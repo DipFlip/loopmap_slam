@@ -1,0 +1,29 @@
+loopmap_slam_node:
+  ros__parameters:
+    image_topic: "/camera/image_raw"
+    imu_topic: ""                      # Optional, e.g. "/imu/data" for stationary motion gating
+    map_frame: "map"
+    camera_frame: "camera_optical_frame"
+    publish_tf: true
+
+    checkpoint: "facebook/loopmap"     # Local .safetensors path or HF Hub repo ID
+    device: "cuda"
+    target_hz: 2.0                     # Max keyframe ingest rate
+    long_side: 512
+    anchor_long_side: 384
+    window: 32
+    overlap: 8
+    k_submap: 3
+    k_anchor: 6
+    max_anchors: 120
+    anchor_every: 10
+
+    filter_bad_frames: true
+    imu_gyro_rms_thresh: 0.08
+    imu_accel_std_thresh: 0.25
+
+    publish_points: true
+    max_publish_points: 120000
+    filter_sky: true
+    voxel_size_m: 0.06
+    output_ply: ""                     # Optional PLY path written on ~/finish service or shutdown

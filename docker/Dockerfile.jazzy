@@ -1,0 +1,29 @@
+FROM ros:jazzy-ros-base
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    python3-pip \
+    python3-colcon-common-extensions \
+    ros-jazzy-cv-bridge \
+    ros-jazzy-tf2-ros \
+    libgl1 \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# PyTorch + upstream LoopMap + loopmap_slam share Ubuntu 24.04's Python 3.12 with ROS 2 Jazzy
+RUN pip3 install --no-cache-dir --break-system-packages \
+    --index-url https://download.pytorch.org/whl/cu124 \
+    torch torchvision
+
+WORKDIR /ws/src/loopmap_slam
+COPY . .
+
+RUN pip3 install --no-cache-dir --break-system-packages -e .
+
+WORKDIR /ws
+RUN bash -c "source /opt/ros/jazzy/setup.bash && colcon build --symlink-install --base-paths /ws/src/loopmap_slam/ros2"
+
+ENTRYPOINT ["/bin/bash", "-c", "source /opt/ros/jazzy/setup.bash && source /ws/install/setup.bash && exec \"$@\"", "--"]
+CMD ["ros2", "launch", "loopmap_slam_ros2", "loopmap_slam.launch.py"]

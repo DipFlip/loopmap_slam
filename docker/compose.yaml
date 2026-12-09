@@ -1,0 +1,24 @@
+services:
+  loopmap_slam:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.jazzy
+    network_mode: host
+    ipc: host
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - HF_HOME=/root/.cache/huggingface
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+    volumes:
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command: >
+      ros2 launch loopmap_slam_ros2 loopmap_slam.launch.py
+      image_topic:=${IMAGE_TOPIC:-/camera/image_raw}
+      imu_topic:=${IMU_TOPIC:-}
