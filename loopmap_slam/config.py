@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 @dataclass
 class SlamConfig:
-    """Hyperparameters for streaming local submaps and interlaced global anchors."""
+    """Hyperparameters for streaming local submaps, interlaced anchors, and loop closures."""
 
     # Model / device
     checkpoint: str = "facebook/loopmap"  # Local .safetensors path or HF Hub repo ID
@@ -21,22 +21,39 @@ class SlamConfig:
     overlap: int = 8
     k_submap: int = 3
 
-    # Interlaced global anchor backend
+    # Aspect-ratio-invariant token-budgeted interlaced global anchor backend
     anchor_long_side: int = 384
     k_anchor: int = 6
-    max_anchors: int = 120
-    anchor_every: int = 10  # Refresh global anchors every N submaps
+    max_anchor_patches: int = 42_000  # ~97f @ 4:3, ~125f @ 16:9, ~250f @ 3.3:1 -> flat ~8.5 GiB VRAM
+    max_anchors: int | None = None    # Optional explicit frame cap (overrides token budget when set)
+    anchor_every: int = 10            # Refresh global anchors every N submaps
     enable_gap_repair: bool = True
+    max_anchor_gap_frac: float = 0.15  # Reject shattered single-pass anchors above this gap ratio
 
-    # Pose graph weights (anchor priors dominate global drift; odom smooths seams & bridges gated submaps)
+    # Long-horizon loop-closure bridges (kicks in automatically on long missions / shattered anchors)
+    enable_loop_bridges: bool = True
+    loop_bridge_min_submaps: int = 28
+    k_loop_bridge: int = 4
+    loop_sim_thresh: float = 0.78
+    max_loops_per_submap: int = 2
+    loop_cycle_pos_ratio: float = 0.35
+
+    # Pose graph weights
     w_odom: float = 0.35
     w_anchor: float = 2.0
+    w_loop: float = 1.6
 
     # Input frame quality filtering
     filter_bad_frames: bool = True
     min_channel_std: float = 12.0
     max_green_frac: float = 0.35
     min_laplacian_var: float = 10.0
+
+    # Optional visual-motion keyframe selector (auto-skips stationary/redundant raw video frames)
+    auto_keyframe: bool = False
+    min_parallax_frac: float = 0.045  # Median optical-flow shift as fraction of image diagonal
+    min_keyframe_dt: float = 0.15     # Seconds between accepted keyframes
+    max_keyframe_dt: float = 0.0      # Force keyframe after N seconds even if static (0 = skip static)
 
     # Optional IMU motion gating (skips stationary keyframes when IMU data is provided)
     imu_gyro_rms_thresh: float = 0.08  # rad/s

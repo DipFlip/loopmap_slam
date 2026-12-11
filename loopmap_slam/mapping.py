@@ -47,7 +47,7 @@ def write_ply_binary(path: str | Path, points: np.ndarray, colors_u8: np.ndarray
 def build_clean_pointcloud(
     submaps: Sequence[Submap],
     global_submap_poses: Sequence[Sim3],
-    images_chw_f32: Sequence[np.ndarray],
+    images_hwc_u8: Sequence[np.ndarray],
     *,
     world_sim3: Sim3 | None = None,
     max_pts: int = 500_000,
@@ -77,13 +77,16 @@ def build_clean_pointcloud(
 
         for loc_i, glob_i in enumerate(sm.frame_indices):
             v = sm.valid_mask[loc_i].copy()
-            d_w = sm.depth[loc_i] * s_tot
+            d_w = sm.depth[loc_i].astype(np.float32) * s_tot
             if world_sim3 is not None:
                 v &= (d_w > 0.35) & (d_w < max_depth)
             else:
                 v &= d_w > 1e-3
 
-            rgb_u8 = np.clip(images_chw_f32[glob_i].transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
+            rgb_u8 = images_hwc_u8[glob_i]
+            if rgb_u8.shape[0] != H or rgb_u8.shape[1] != W:
+                rgb_u8 = cv2.resize(rgb_u8, (W, H), interpolation=cv2.INTER_LINEAR)
+
             if filter_sky:
                 bgr = rgb_u8[:, :, ::-1]
                 hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
@@ -94,12 +97,15 @@ def build_clean_pointcloud(
                 xn = (uu - Ki[0, 2]) / max(Ki[0, 0], 1e-3)
                 yn = (vv - Ki[1, 2]) / max(Ki[1, 1], 1e-3)
                 R_wc = R_tot @ sm.c2w[loc_i, :3, :3]
-                # Use world +Z if aligned to Z-up frame, else camera -Y ("up" in OpenCV frame)
                 up_axis = R_wc[2] if world_sim3 is not None else -R_wc[1]
                 ray_up = (up_axis[0] * xn + up_axis[1] * yn + up_axis[2]) / np.sqrt(xn * xn + yn * yn + 1.0)
                 blue_sky = (h_deg >= 175.0) & (h_deg <= 255.0) & (sat > 0.12) & (val > 0.30) & (ray_up > -0.06)
                 haze_sky = (val > 0.70) & (sat < 0.25) & (ray_up > 0.02)
-                far_thr = max_depth * 0.45 if world_sim3 is not None else float(np.percentile(d_w[v], 85)) if v.any() else 1e9
+                far_thr = (
+                    max_depth * 0.45
+                    if world_sim3 is not None
+                    else (float(np.percentile(d_w[v], 85)) if v.any() else 1e9)
+                )
                 up_far = (ray_up > 0.12) & (d_w > far_thr)
                 sky = cv2.dilate((blue_sky | haze_sky | up_far).astype(np.uint8), k_sky) > 0
                 v &= ~sky
@@ -110,7 +116,7 @@ def build_clean_pointcloud(
             if len(xs) > per_fr:
                 sel = rng.choice(len(xs), size=per_fr, replace=False)
                 xs, ys = xs[sel], ys[sel]
-            p_loc = sm.points[loc_i, ys, xs].astype(np.float64)
+            p_loc = sm.backproject_pixels(loc_i, ys, xs)
             p_w = s_tot * (p_loc @ R_tot.T) + t_tot[None, :]
             all_pts.append(p_w.astype(np.float32))
             all_cols.append(rgb_u8[ys, xs])
@@ -123,7 +129,6 @@ def build_clean_pointcloud(
     keep = np.isfinite(pts).all(axis=1)
     pts, cols = pts[keep], cols[keep]
 
-    # Uniform voxel deduplication before SOR (prevents density bias at stationary spots)
     eff_vox = voxel_size if world_sim3 is not None else max(float(np.linalg.norm(pts.std(0))) * 0.0025, 1e-4)
     if len(pts) > 10_000 and eff_vox > 0:
         q = np.floor(pts / eff_vox).astype(np.int64)

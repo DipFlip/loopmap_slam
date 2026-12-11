@@ -8,15 +8,18 @@ loopmap_slam_node:
 
     checkpoint: "facebook/loopmap"     # Local .safetensors path or HF Hub repo ID
     device: "cuda"
-    target_hz: 2.0                     # Max keyframe ingest rate
+    target_hz: 5.0                     # Max pre-filter rate fed into auto_keyframe selector
+    auto_keyframe: true                # Visual optical-flow keyframe selector (auto-skips static frames)
+    min_parallax_frac: 0.045
     long_side: 512
     anchor_long_side: 384
     window: 32
     overlap: 8
     k_submap: 3
     k_anchor: 6
-    max_anchors: 120
+    max_anchor_patches: 42000          # Aspect-ratio-invariant token budget (~8.5 GiB VRAM)
     anchor_every: 10
+    enable_loop_bridges: true
 
     filter_bad_frames: true
     imu_gyro_rms_thresh: 0.08

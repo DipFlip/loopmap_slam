@@ -91,15 +91,18 @@ class LoopMapSlamNode(Node):
 
         self.declare_parameter("checkpoint", "facebook/loopmap")
         self.declare_parameter("device", "cuda")
-        self.declare_parameter("target_hz", 2.0)
+        self.declare_parameter("target_hz", 5.0)
+        self.declare_parameter("auto_keyframe", True)
+        self.declare_parameter("min_parallax_frac", 0.045)
         self.declare_parameter("long_side", 512)
         self.declare_parameter("anchor_long_side", 384)
         self.declare_parameter("window", 32)
         self.declare_parameter("overlap", 8)
         self.declare_parameter("k_submap", 3)
         self.declare_parameter("k_anchor", 6)
-        self.declare_parameter("max_anchors", 120)
+        self.declare_parameter("max_anchor_patches", 42000)
         self.declare_parameter("anchor_every", 10)
+        self.declare_parameter("enable_loop_bridges", True)
         self.declare_parameter("filter_bad_frames", True)
         self.declare_parameter("imu_gyro_rms_thresh", 0.08)
         self.declare_parameter("imu_accel_std_thresh", 0.25)
@@ -127,8 +130,11 @@ class LoopMapSlamNode(Node):
             overlap=int(self.get_parameter("overlap").value),
             k_submap=int(self.get_parameter("k_submap").value),
             k_anchor=int(self.get_parameter("k_anchor").value),
-            max_anchors=int(self.get_parameter("max_anchors").value),
+            max_anchor_patches=int(self.get_parameter("max_anchor_patches").value),
             anchor_every=int(self.get_parameter("anchor_every").value),
+            enable_loop_bridges=bool(self.get_parameter("enable_loop_bridges").value),
+            auto_keyframe=bool(self.get_parameter("auto_keyframe").value),
+            min_parallax_frac=float(self.get_parameter("min_parallax_frac").value),
             filter_bad_frames=bool(self.get_parameter("filter_bad_frames").value),
             imu_gyro_rms_thresh=float(self.get_parameter("imu_gyro_rms_thresh").value),
             imu_accel_std_thresh=float(self.get_parameter("imu_accel_std_thresh").value),

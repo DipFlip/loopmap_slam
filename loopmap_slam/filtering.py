@@ -1,4 +1,4 @@
-"""Input frame quality filtering and optional IMU motion gating."""
+"""Input frame quality filtering, visual-motion keyframe selection, and IMU motion gating."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import numpy as np
 
 def compute_sharpness(rgb_u8: np.ndarray) -> float:
     """Laplacian variance sharpness score on an RGB uint8 image."""
-    gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY)
+    gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY) if rgb_u8.ndim == 3 else rgb_u8
     return float(cv2.Laplacian(gray, cv2.CV_32F).var())
 
 
@@ -23,6 +23,8 @@ def is_valid_frame(
 
     Returns ``(ok, reason, sharpness)``.
     """
+    if rgb_u8.ndim == 2:
+        rgb_u8 = np.repeat(rgb_u8[:, :, None], 3, axis=2)
     if rgb_u8.ndim != 3 or rgb_u8.shape[2] != 3:
         return False, "invalid_shape", 0.0
 
@@ -59,3 +61,93 @@ def is_imu_moving(
     gyro_rms = float(np.sqrt(np.mean(np.sum(gyro_xyz * gyro_xyz, axis=1)))) if len(gyro_xyz) else 0.0
     accel_std = float(np.linalg.norm(accel_xyz.std(axis=0))) if len(accel_xyz) > 1 else 0.0
     return (gyro_rms >= gyro_rms_thresh) or (accel_std >= accel_std_thresh)
+
+
+class KeyframeSelector:
+    """Fast (<1 ms) visual-motion keyframe selector using sparse Lucas-Kanade optical flow.
+
+    Allows feeding raw 10-60 Hz cameras, videos, or ROS 2 topics without manual stride tuning:
+    automatically skips stationary/redundant frames and triggers denser keyframes through turns.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_parallax_frac: float = 0.045,
+        min_dt: float = 0.15,
+        max_dt: float = 0.0,
+        track_width: int = 160,
+    ):
+        self.min_parallax_frac = float(min_parallax_frac)
+        self.min_dt = float(min_dt)
+        self.max_dt = float(max_dt)
+        self.track_width = int(track_width)
+
+        self._prev_gray: np.ndarray | None = None
+        self._prev_pts: np.ndarray | None = None
+        self._prev_ts: float = -1e18
+        self._diag: float = 1.0
+
+    def reset(self) -> None:
+        self._prev_gray = None
+        self._prev_pts = None
+        self._prev_ts = -1e18
+
+    def _to_small_gray(self, rgb_u8: np.ndarray) -> np.ndarray:
+        gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY) if rgb_u8.ndim == 3 else rgb_u8
+        h, w = gray.shape[:2]
+        if w > self.track_width:
+            nh = max(32, int(round(h * (self.track_width / w))))
+            gray = cv2.resize(gray, (self.track_width, nh), interpolation=cv2.INTER_AREA)
+        return gray
+
+    def _detect_features(self, gray: np.ndarray) -> np.ndarray | None:
+        return cv2.goodFeaturesToTrack(gray, maxCorners=120, qualityLevel=0.02, minDistance=8, blockSize=5)
+
+    def should_accept(self, rgb_u8: np.ndarray, timestamp: float) -> tuple[bool, float]:
+        """Return ``(accept, parallax_frac)`` and update internal reference when accepted."""
+        gray = self._to_small_gray(rgb_u8)
+        if self._prev_gray is None:
+            self._prev_gray = gray
+            self._prev_pts = self._detect_features(gray)
+            self._prev_ts = float(timestamp)
+            self._diag = float(np.hypot(gray.shape[0], gray.shape[1]))
+            return True, 1.0
+
+        dt = float(timestamp) - self._prev_ts
+        if dt < self.min_dt - 1e-4:
+            return False, 0.0
+
+        parallax = 0.0
+        tracked_frac = 0.0
+        if self._prev_pts is not None and len(self._prev_pts) >= 8:
+            nxt, status, _ = cv2.calcOpticalFlowPyrLK(
+                self._prev_gray,
+                gray,
+                self._prev_pts,
+                None,
+                winSize=(15, 15),
+                maxLevel=2,
+            )
+            if nxt is not None and status is not None:
+                ok = status.ravel() == 1
+                tracked_frac = float(ok.sum()) / float(len(self._prev_pts))
+                if int(ok.sum()) >= 6:
+                    disp = np.linalg.norm(nxt[ok, 0] - self._prev_pts[ok, 0], axis=1)
+                    parallax = float(np.median(disp)) / max(self._diag, 1.0)
+                else:
+                    # Large jump / scene change where almost all tracks dropped
+                    parallax = 1.0
+        else:
+            # Fallback normalized pixel diff when prior frame had few corners
+            diff = float(np.mean(np.abs(gray.astype(np.float32) - self._prev_gray.astype(np.float32)))) / 255.0
+            parallax = diff * 0.5
+
+        timeout_hit = self.max_dt > 0.0 and dt >= self.max_dt
+        moved_enough = (parallax >= self.min_parallax_frac) or (tracked_frac < 0.48)
+        if moved_enough or timeout_hit:
+            self._prev_gray = gray
+            self._prev_pts = self._detect_features(gray)
+            self._prev_ts = float(timestamp)
+            return True, parallax
+        return False, parallax

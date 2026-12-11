@@ -1,4 +1,4 @@
-"""Submap representation and dense overlapping-pixel IRLS Sim(3) registration."""
+"""Compact Submap representation (float16 depth, on-the-fly 3D backprojection) and dense Sim(3) registration."""
 
 from __future__ import annotations
 
@@ -11,21 +11,40 @@ from loopmap_slam.sim3 import Sim3, rot_angle_deg, umeyama_sim3
 
 @dataclass
 class Submap:
-    """Single local LoopMap submap reconstruction."""
+    """Memory-compact local LoopMap submap reconstruction.
+
+    Stores depth as float16 (~7x less host RAM than caching full float32 3D pointmaps)
+    and backprojects requested pixels on demand using LoopMap's exact integer pixel-center
+    pinhole convention.
+    """
 
     idx: int
     frame_indices: list[int]  # global keyframe indices covered by this submap
-    c2w: np.ndarray           # (W, 4, 4) camera-to-world in local submap frame
-    intrinsics: np.ndarray    # (W, 3, 3) pixel intrinsics at submap resolution
-    depth: np.ndarray         # (W, H, W_img) float32 z-depth
-    points: np.ndarray        # (W, H, W_img, 3) float32 3D points in local submap frame
+    c2w: np.ndarray           # (W, 4, 4) float32 camera-to-world in local submap frame
+    intrinsics: np.ndarray    # (W, 3, 3) float32 pixel intrinsics at submap resolution
+    depth: np.ndarray         # (W, H, W_img) float16 z-depth
     valid_mask: np.ndarray    # (W, H, W_img) bool mask rejecting borders, far tail, depth jumps
+
+    def backproject_pixels(self, local_idx: int, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+        """Backproject pixel coordinates ``(ys, xs)`` to ``(N, 3)`` float64 points in local submap frame."""
+        d = self.depth[local_idx, ys, xs].astype(np.float64)
+        K = self.intrinsics[local_idx].astype(np.float64)
+        fx, fy = K[0, 0], K[1, 1]
+        cx, cy = K[0, 2], K[1, 2]
+        skew = K[0, 1]
+        y_n = (ys.astype(np.float64) - cy) / fy
+        x_n = (xs.astype(np.float64) - cx - skew * y_n) / fx
+        p_cam = np.column_stack([x_n * d, y_n * d, d])
+        R = self.c2w[local_idx, :3, :3].astype(np.float64)
+        t = self.c2w[local_idx, :3, 3].astype(np.float64)
+        return (p_cam @ R.T) + t[None, :]
 
 
 def compute_valid_depth_mask(depth: np.ndarray, *, border_px: int = 6, max_rel_jump: float = 0.05) -> np.ndarray:
     """Fast 2D depth-discontinuity, border, and far-tail mask per frame."""
-    N, H, W = depth.shape
-    valid = np.isfinite(depth) & (depth > 1e-4)
+    d_f32 = depth.astype(np.float32, copy=False)
+    N, H, W = d_f32.shape
+    valid = np.isfinite(d_f32) & (d_f32 > 1e-4)
     if H > 2 * border_px and W > 2 * border_px:
         valid[:, :border_px, :] = False
         valid[:, -border_px:, :] = False
@@ -33,7 +52,7 @@ def compute_valid_depth_mask(depth: np.ndarray, *, border_px: int = 6, max_rel_j
         valid[:, :, -border_px:] = False
 
     for i in range(N):
-        d = depth[i]
+        d = d_f32[i]
         v = valid[i]
         if int(v.sum()) < 100:
             continue
@@ -74,8 +93,8 @@ def align_submaps_dense(
             if len(xs) > pts_per_frame:
                 sel = rng.choice(len(xs), size=pts_per_frame, replace=False)
                 xs, ys = xs[sel], ys[sel]
-            pa_list.append(sub_a.points[ia, ys, xs].astype(np.float64))
-            pb_list.append(sub_b.points[ib, ys, xs].astype(np.float64))
+            pa_list.append(sub_a.backproject_pixels(ia, ys, xs))
+            pb_list.append(sub_b.backproject_pixels(ib, ys, xs))
         ca_list.append(sub_a.c2w[ia, :3, 3].astype(np.float64))
         cb_list.append(sub_b.c2w[ib, :3, 3].astype(np.float64))
         Ra_list.append(sub_a.c2w[ia, :3, :3].astype(np.float64))
@@ -151,7 +170,7 @@ def align_submap_to_anchor_consensus(
 
     ca_span = float(np.max(np.linalg.norm(ca - ca.mean(0), axis=1)))
     anc_depths = [
-        float(np.median(anc_sm.depth[ia][anc_sm.valid_mask[ia]]))
+        float(np.median(anc_sm.depth[ia][anc_sm.valid_mask[ia]].astype(np.float32)))
         for ia, _ in shared_pairs
         if int(anc_sm.valid_mask[ia].sum()) > 20
     ]

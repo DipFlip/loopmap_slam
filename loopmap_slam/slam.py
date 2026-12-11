@@ -22,7 +22,12 @@ from loopmap_slam.alignment import (
 )
 from loopmap_slam.anchors import check_anchor_odom_consistency, select_motion_aware_anchors
 from loopmap_slam.config import SlamConfig
-from loopmap_slam.filtering import compute_sharpness, is_valid_frame
+from loopmap_slam.filtering import KeyframeSelector, compute_sharpness, is_valid_frame
+from loopmap_slam.loop_closure import (
+    extract_dinov3_descriptors,
+    propose_loop_candidates,
+    verify_loop_bridge,
+)
 from loopmap_slam.mapping import build_clean_pointcloud, write_ply_binary
 from loopmap_slam.pose_graph import optimize_anchor_backed_graph
 from loopmap_slam.sim3 import Sim3, rot_angle_deg, sim3_compose, stitch_global_poses
@@ -38,21 +43,40 @@ class SlamUpdate:
     latest_c2w: np.ndarray  # (4, 4) latest accepted keyframe pose in SLAM world frame
     snapped_gaps: int = 0
     gated_submaps: int = 0
+    loop_closures_added: int = 0
 
 
-def _preprocess_rgb(rgb_u8: np.ndarray, size_hw: tuple[int, int]) -> torch.Tensor:
-    """Match LoopMap's exact PIL bicubic resize and [0, 1] CHW tensor convention."""
+def _resize_rgb_u8(rgb_u8: np.ndarray, size_hw: tuple[int, int]) -> np.ndarray:
+    """Match LoopMap's exact PIL bicubic resize and return compact writable uint8 HWC array."""
     pil = Image.fromarray(rgb_u8).resize((size_hw[1], size_hw[0]), Image.Resampling.BICUBIC)
-    arr = np.asarray(pil, dtype=np.float32) / 255.0
-    return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+    return np.array(pil, dtype=np.uint8, copy=True)
+
+
+def _u8_hwc_to_chw_f32(img_u8: np.ndarray) -> torch.Tensor:
+    return torch.from_numpy(img_u8).permute(2, 0, 1).to(dtype=torch.float32).div_(255.0).contiguous()
+
+
+def _scale_intrinsics(K: np.ndarray, src_hw: tuple[int, int], dst_hw: tuple[int, int]) -> np.ndarray:
+    """Scale pixel-center intrinsics from src_hw -> dst_hw matching LoopMap's convention."""
+    sy = dst_hw[0] / float(src_hw[0])
+    sx = dst_hw[1] / float(src_hw[1])
+    out = K.copy().astype(np.float32)
+    out[:, 0, 0] *= sx
+    out[:, 0, 1] *= sx
+    out[:, 1, 1] *= sy
+    out[:, 0, 2] = out[:, 0, 2] * sx + 0.5 * (sx - 1.0)
+    out[:, 1, 2] = out[:, 1, 2] * sy + 0.5 * (sy - 1.0)
+    return out
 
 
 class InterlacedLoopMapSLAM:
     """Strictly causal streaming monocular SLAM backed by LoopMap.
 
-    Feed RGB frames via :meth:`add_frame` (from a live ROS 2 topic, video, or directory)
-    and call :meth:`finish` at end of sequence to flush any trailing frames and perform
-    a final interlaced global anchor pass.
+    - Supports arbitrary camera aspect ratios via token-budgeted interlaced global anchors.
+    - Memory-compact host caches (~8x lower CPU RAM via uint8 frames + float16 depths).
+    - Optional visual-motion keyframe selection (`auto_keyframe=True`) for raw 10-60 Hz streams.
+    - Automatically enables free DINOv3 VPR + 16-frame LoopMap loop bridges on long horizons
+      and safely rejects shattered global anchor passes.
     """
 
     def __init__(self, config: SlamConfig | None = None, mapper: LoopMapper | None = None):
@@ -74,25 +98,45 @@ class InterlacedLoopMapSLAM:
             host_offload_above_patches=self.cfg.host_offload_above_patches,
         )
         self._warmed_up = False
+        self.reset()
 
-        # Image grids initialized from first valid frame
+    def reset(self) -> None:
+        """Clear all SLAM trajectory/map state while keeping the loaded GPU model."""
         self.submap_hw: tuple[int, int] | None = None
         self.anchor_hw: tuple[int, int] | None = None
+        self._eff_max_anchors: int = self.cfg.max_anchors or 120
 
-        # Accepted keyframe storage
+        self._kf_selector = (
+            KeyframeSelector(
+                min_parallax_frac=self.cfg.min_parallax_frac,
+                min_dt=self.cfg.min_keyframe_dt,
+                max_dt=self.cfg.max_keyframe_dt,
+            )
+            if self.cfg.auto_keyframe
+            else None
+        )
+
+        # Compact keyframe caches (uint8 HWC anchor images kept globally; 512px kept only while active)
         self.timestamps: list[float] = []
-        self.submap_tensors: list[torch.Tensor] = []  # (3, H_s, W_s) CPU float32
-        self.anchor_tensors: list[torch.Tensor] = []  # (3, H_a, W_a) CPU float32
+        self._active_submap_u8: dict[int, np.ndarray] = {}
+        self.anchor_u8: list[np.ndarray] = []
         self.sharpness: list[float] = []
         self.rejected_frames: int = 0
+        self.skipped_static_frames: int = 0
 
         # Streaming submap & graph state
         self.submaps: list[Submap] = []
         self.odom_poses: list[Sim3] = []
         self.odom_edges: list[tuple[int, int, Sim3, float]] = []
+        self.loop_edges: list[tuple[int, int, Sim3, float]] = []
         self.global_poses: list[Sim3] = []
         self.last_anchor_poses: list[Sim3 | None] = []
+        self._last_valid_anchor_weights: list[float] = []
+        self._cum_path_len: list[float] = []
         self._next_window_start: int = 0
+
+        # Lazy DINOv3 descriptors for long-horizon loop bridges
+        self._frame_descs: list[np.ndarray] = []
 
         # Causal per-step motion accumulators (indexed by frame i -> i+1)
         self._step_rot_sum: list[float] = []
@@ -102,10 +146,12 @@ class InterlacedLoopMapSLAM:
         # Telemetry
         self.t_submaps: float = 0.0
         self.t_anchors: float = 0.0
+        self.t_loops: float = 0.0
         self.t_align: float = 0.0
         self.t_opt: float = 0.0
         self.anchor_updates: int = 0
         self.anchor_repairs: int = 0
+        self.anchor_rejected_shattered: int = 0
         self.final_anchor_count: int = 0
         self.last_snapped_gaps: int = 0
         self.last_gated_submaps: int = 0
@@ -114,8 +160,21 @@ class InterlacedLoopMapSLAM:
     def num_frames(self) -> int:
         return len(self.timestamps)
 
-    def add_frame(self, rgb_u8: np.ndarray, timestamp: float, *, filter_frame: bool | None = None) -> SlamUpdate | None:
-        """Ingest one RGB uint8 frame. Returns a :class:`SlamUpdate` when a submap completes."""
+    @property
+    def effective_max_anchors(self) -> int:
+        return self._eff_max_anchors
+
+    def add_frame(
+        self,
+        rgb_u8: np.ndarray,
+        timestamp: float,
+        *,
+        filter_frame: bool | None = None,
+    ) -> SlamUpdate | None:
+        """Ingest one RGB (or grayscale) uint8 frame. Returns :class:`SlamUpdate` when a submap completes."""
+        if rgb_u8.ndim == 2:
+            rgb_u8 = np.repeat(rgb_u8[:, :, None], 3, axis=2)
+
         do_filter = self.cfg.filter_bad_frames if filter_frame is None else filter_frame
         if do_filter:
             ok, _, sharp = is_valid_frame(
@@ -130,25 +189,36 @@ class InterlacedLoopMapSLAM:
         else:
             sharp = compute_sharpness(rgb_u8)
 
+        if self._kf_selector is not None:
+            keep_kf, _ = self._kf_selector.should_accept(rgb_u8, timestamp)
+            if not keep_kf:
+                self.skipped_static_frames += 1
+                return None
+
         if self.submap_hw is None:
             H, W = rgb_u8.shape[:2]
             self.submap_hw = inference_size_hw(H, W, long_side=self.cfg.long_side)
             self.anchor_hw = inference_size_hw(H, W, long_side=self.cfg.anchor_long_side)
+            if self.cfg.max_anchors is not None:
+                self._eff_max_anchors = int(self.cfg.max_anchors)
+            else:
+                patches_per_frame = (self.anchor_hw[0] // 16) * (self.anchor_hw[1] // 16)
+                self._eff_max_anchors = int(min(300, max(48, self.cfg.max_anchor_patches // max(1, patches_per_frame))))
 
-        t_sub = _preprocess_rgb(rgb_u8, self.submap_hw)
-        t_anc = t_sub if self.anchor_hw == self.submap_hw else _preprocess_rgb(rgb_u8, self.anchor_hw)
+        gi = len(self.timestamps)
+        sub_img = _resize_rgb_u8(rgb_u8, self.submap_hw)
+        anc_img = sub_img if self.anchor_hw == self.submap_hw else _resize_rgb_u8(rgb_u8, self.anchor_hw)
 
         self.timestamps.append(float(timestamp))
-        self.submap_tensors.append(t_sub)
-        self.anchor_tensors.append(t_anc)
+        self._active_submap_u8[gi] = sub_img
+        self.anchor_u8.append(anc_img)
         self.sharpness.append(float(sharp))
 
-        if len(self.timestamps) > 1:
+        if gi > 0:
             self._step_rot_sum.append(0.0)
             self._step_tr_sum.append(0.0)
             self._step_cnt.append(0.0)
 
-        # Trigger local submap solve once W frames are available from _next_window_start
         if self.num_frames - self._next_window_start >= self.cfg.window:
             fidxs = list(range(self._next_window_start, self._next_window_start + self.cfg.window))
             self._next_window_start += self.cfg.window - self.cfg.overlap
@@ -173,15 +243,29 @@ class InterlacedLoopMapSLAM:
                 fidxs = list(range(self._next_window_start, self.num_frames))
             update = self._process_window(fidxs, force_anchor=True)
         elif len(self.submaps) >= 4:
-            # Ensure final global anchor pass ran on the completed mission
             update = self._run_global_anchor_update()
         return update
+
+    def _get_submap_tensor(self, gi: int) -> torch.Tensor:
+        img = self._active_submap_u8.get(gi)
+        if img is not None:
+            return _u8_hwc_to_chw_f32(img)
+        # Re-upsample from compact anchor cache if needed (e.g. for an older loop bridge)
+        assert self.submap_hw is not None
+        return _u8_hwc_to_chw_f32(_resize_rgb_u8(self.anchor_u8[gi], self.submap_hw))
+
+    def _evict_stale_submap_images(self) -> None:
+        # Keep only frames that could still be needed by the next window or trailing finish()
+        keep_from = max(0, self._next_window_start - max(self.cfg.overlap + 6, 18))
+        stale = [k for k in self._active_submap_u8 if k < keep_from]
+        for k in stale:
+            del self._active_submap_u8[k]
 
     def _ensure_warmup(self) -> None:
         if self._warmed_up or self.num_frames == 0:
             return
         n_w = min(8, self.num_frames)
-        batch = torch.stack(self.submap_tensors[:n_w])
+        batch = torch.stack([self._get_submap_tensor(i) for i in range(n_w)])
         with torch.no_grad():
             _ = self.mapper.loop(batch, max_steps=1, decode_steps=[1], adaptive_stopping=False)
             if self.cfg.device.startswith("cuda"):
@@ -189,13 +273,67 @@ class InterlacedLoopMapSLAM:
                 torch.cuda.reset_peak_memory_stats()
         self._warmed_up = True
 
+    def _ensure_descriptors_upto(self, n_frames: int) -> None:
+        if len(self._frame_descs) >= n_frames:
+            return
+        t0 = time.time()
+        start = len(self._frame_descs)
+        chunk = 64
+        for i in range(start, n_frames, chunk):
+            j = min(n_frames, i + chunk)
+            batch = torch.stack([_u8_hwc_to_chw_f32(self.anchor_u8[k]) for k in range(i, j)])
+            vecs = extract_dinov3_descriptors(self.mapper, batch, self.cfg.device)
+            for v in vecs:
+                self._frame_descs.append(v)
+        self.t_loops += time.time() - t0
+
+    def _maybe_detect_loop_bridges(self, m: int) -> int:
+        if not self.cfg.enable_loop_bridges or len(self.submaps) < self.cfg.loop_bridge_min_submaps:
+            return 0
+        max_cov = self.submaps[m].frame_indices[-1] + 1
+        self._ensure_descriptors_upto(max_cov)
+        descs = np.asarray(self._frame_descs, dtype=np.float32)
+
+        t0 = time.time()
+        cands = propose_loop_candidates(
+            m,
+            self.submaps,
+            descs,
+            overlap=self.cfg.overlap,
+            sim_thresh=self.cfg.loop_sim_thresh,
+            max_candidates=self.cfg.max_loops_per_submap,
+        )
+        added = 0
+        for _, j, gi_curr, gi_old in cands:
+            path_dist = abs(self._cum_path_len[m] - self._cum_path_len[j])
+            res = verify_loop_bridge(
+                self.mapper,
+                self._get_submap_tensor,
+                self.submaps[j],
+                self.submaps[m],
+                gi_old,
+                gi_curr,
+                self.global_poses[j],
+                self.global_poses[m],
+                path_dist,
+                k_bridge=self.cfg.k_loop_bridge,
+                max_cycle_pos_ratio=self.cfg.loop_cycle_pos_ratio,
+                device=self.cfg.device,
+            )
+            if res is not None:
+                T_j_m, ew = res
+                self.loop_edges.append((j, m, T_j_m, ew))
+                added += 1
+        self.t_loops += time.time() - t0
+        return added
+
     def _process_window(self, fidxs: list[int], *, force_anchor: bool) -> SlamUpdate:
         self._ensure_warmup()
         m = len(self.submaps)
 
         # 1. Local overlapping submap inference
         t0 = time.time()
-        batch = torch.stack([self.submap_tensors[i] for i in fidxs])
+        batch = torch.stack([self._get_submap_tensor(i) for i in fidxs])
         with torch.no_grad():
             looped = self.mapper.loop(
                 batch,
@@ -209,17 +347,17 @@ class InterlacedLoopMapSLAM:
 
         rec = looped.primary
         dep_m = rec.depth.cpu().numpy()
-        c2w_m = rec.camera_to_world.cpu().numpy()
+        c2w_m = rec.camera_to_world.cpu().numpy().astype(np.float32)
         sm = Submap(
             idx=m,
             frame_indices=fidxs,
             c2w=c2w_m,
-            intrinsics=rec.intrinsics.cpu().numpy(),
-            depth=dep_m,
-            points=rec.points.cpu().numpy(),
+            intrinsics=rec.intrinsics.cpu().numpy().astype(np.float32),
+            depth=dep_m.astype(np.float16),
             valid_mask=compute_valid_depth_mask(dep_m),
         )
         self.submaps.append(sm)
+        self._evict_stale_submap_images()
 
         # Accumulate causal per-step motion for motion-aware anchor placement
         valid_d = dep_m[np.isfinite(dep_m) & (dep_m > 1e-3)]
@@ -235,6 +373,7 @@ class InterlacedLoopMapSLAM:
         if m == 0:
             self.odom_poses.append((1.0, np.eye(3), np.zeros(3)))
             self.global_poses.append((1.0, np.eye(3), np.zeros(3)))
+            self._cum_path_len.append(0.0)
         else:
             ta0 = time.time()
             prev = self.submaps[m - 1]
@@ -245,23 +384,31 @@ class InterlacedLoopMapSLAM:
             self.odom_edges.append((m - 1, m, T_prev_curr, odom_w))
             self.odom_poses.append(sim3_compose(self.odom_poses[m - 1], T_prev_curr))
             self.global_poses.append(sim3_compose(self.global_poses[m - 1], T_prev_curr))
+            step_d = float(np.linalg.norm(self.global_poses[m][2] - self.global_poses[m - 1][2]))
+            self._cum_path_len.append(self._cum_path_len[-1] + step_d)
             self.t_align += time.time() - ta0
 
-        # 3. Periodic motion-aware interlaced global anchor update
+        # 3. Long-horizon DINOv3 loop bridges (only active once mission exceeds loop_bridge_min_submaps)
+        n_loops = self._maybe_detect_loop_bridges(m)
+
+        # 4. Periodic motion-aware interlaced global anchor update
         should_anchor = force_anchor or ((m + 1) % self.cfg.anchor_every == 0)
         if should_anchor and len(self.submaps) >= 4:
-            return self._run_global_anchor_update()
+            upd = self._run_global_anchor_update()
+            upd.loop_closures_added = n_loops
+            return upd
 
         return SlamUpdate(
             submap_idx=m,
             anchor_updated=False,
             num_frames=self.num_frames,
             latest_c2w=self._latest_pose_in_world(),
+            loop_closures_added=n_loops,
         )
 
     def _solve_and_align_anchors(self, anc_fidxs: list[int]):
         tg0 = time.time()
-        batch = torch.stack([self.anchor_tensors[i] for i in anc_fidxs])
+        batch = torch.stack([_u8_hwc_to_chw_f32(self.anchor_u8[i]) for i in anc_fidxs])
         with torch.no_grad():
             anc_loop = self.mapper.loop(
                 batch,
@@ -272,23 +419,27 @@ class InterlacedLoopMapSLAM:
             if self.cfg.device.startswith("cuda"):
                 torch.cuda.synchronize()
         anc_rec = anc_loop.primary
-        anc_c2w = anc_rec.camera_to_world.cpu().numpy()
-        anc_K = anc_rec.intrinsics.cpu().numpy()
+        anc_c2w = anc_rec.camera_to_world.cpu().numpy().astype(np.float32)
+        anc_K = anc_rec.intrinsics.cpu().numpy().astype(np.float32)
         anc_dep = anc_rec.depth.cpu().numpy()
-        anc_pts = anc_rec.points.cpu().numpy()
 
         H_s, W_s = self.submaps[-1].depth.shape[1], self.submaps[-1].depth.shape[2]
         H_a, W_a = anc_dep.shape[1], anc_dep.shape[2]
         if (H_a, W_a) != (H_s, W_s):
             anc_dep_rs = np.empty((len(anc_fidxs), H_s, W_s), dtype=np.float32)
-            anc_pts_rs = np.empty((len(anc_fidxs), H_s, W_s, 3), dtype=np.float32)
             for k in range(len(anc_fidxs)):
                 anc_dep_rs[k] = cv2.resize(anc_dep[k], (W_s, H_s), interpolation=cv2.INTER_LINEAR)
-                for ch in range(3):
-                    anc_pts_rs[k, :, :, ch] = cv2.resize(anc_pts[k, :, :, ch], (W_s, H_s), interpolation=cv2.INTER_LINEAR)
-            anc_dep, anc_pts = anc_dep_rs, anc_pts_rs
+            anc_dep = anc_dep_rs
+            anc_K = _scale_intrinsics(anc_K, (H_a, W_a), (H_s, W_s))
 
-        anc_sm = Submap(-1, anc_fidxs, anc_c2w, anc_K, anc_dep, anc_pts, compute_valid_depth_mask(anc_dep))
+        anc_sm = Submap(
+            idx=-1,
+            frame_indices=anc_fidxs,
+            c2w=anc_c2w,
+            intrinsics=anc_K,
+            depth=anc_dep.astype(np.float16),
+            valid_mask=compute_valid_depth_mask(anc_dep),
+        )
         self.t_anchors += time.time() - tg0
 
         anc_map = {gi: ai for ai, gi in enumerate(anc_fidxs)}
@@ -324,7 +475,7 @@ class InterlacedLoopMapSLAM:
         sharp_arr = np.asarray(self.sharpness, dtype=np.float64)
 
         anc_fidxs = select_motion_aware_anchors(
-            self.submaps, step_rot, step_tr, sharp_arr, max_anchors=self.cfg.max_anchors
+            self.submaps, step_rot, step_tr, sharp_arr, max_anchors=self._eff_max_anchors
         )
         a_poses, a_weights, a_rel_errs, a_rot_errs = self._solve_and_align_anchors(anc_fidxs)
         self.anchor_updates += 1
@@ -347,7 +498,7 @@ class InterlacedLoopMapSLAM:
                     step_rot,
                     step_tr,
                     sharp_arr,
-                    max_anchors=self.cfg.max_anchors,
+                    max_anchors=self._eff_max_anchors,
                     extra_frames=bridge_frames,
                 )
                 a_poses2, a_weights2, a_rel_errs2, a_rot_errs2 = self._solve_and_align_anchors(anc_fidxs2)
@@ -360,28 +511,40 @@ class InterlacedLoopMapSLAM:
                         anc_fidxs2, a_poses2, a_weights2, a_rel_errs2, a_rot_errs2, snapped_gaps2, valid_mask2
                     )
 
-        for idx_m, ok in enumerate(valid_mask):
-            if not ok:
-                a_weights[idx_m] = 0.0
+        # Shattered-anchor safety gate: never corrupt the pose graph if sparse anchor lost overlap
+        gap_frac = len(snapped_gaps) / max(1, len(self.odom_edges))
+        shattered = gap_frac > self.cfg.max_anchor_gap_frac
+        if shattered:
+            self.anchor_rejected_shattered += 1
+            use_anchors: list[Sim3 | None] = [None] * len(self.submaps)
+            use_weights: list[float] = [0.0] * len(self.submaps)
+        else:
+            use_anchors = a_poses
+            use_weights = [w if ok else 0.0 for w, ok in zip(a_weights, valid_mask)]
 
         to0 = time.time()
         self.global_poses = optimize_anchor_backed_graph(
             len(self.submaps),
-            a_poses,
-            a_weights,
+            use_anchors,
+            use_weights,
             self.odom_edges,
+            loop_edges=self.loop_edges,
+            init_fallback=self.global_poses,
             w_odom=self.cfg.w_odom,
             w_anchor=self.cfg.w_anchor,
+            w_loop=self.cfg.w_loop,
         )
         self.t_opt += time.time() - to0
-        self.last_anchor_poses = a_poses
+        if not shattered:
+            self.last_anchor_poses = a_poses
+            self._last_valid_anchor_weights = use_weights
         self.final_anchor_count = len(anc_fidxs)
         self.last_snapped_gaps = len(snapped_gaps)
         self.last_gated_submaps = sum(1 for ok in valid_mask if not ok)
 
         return SlamUpdate(
             submap_idx=len(self.submaps) - 1,
-            anchor_updated=True,
+            anchor_updated=not shattered,
             num_frames=self.num_frames,
             latest_c2w=self._latest_pose_in_world(),
             snapped_gaps=self.last_snapped_gaps,
@@ -404,7 +567,10 @@ class InterlacedLoopMapSLAM:
         if mode == "odom":
             poses = self.odom_poses
         elif mode == "direct" and self.last_anchor_poses:
-            poses = [p if p is not None else self.odom_poses[i] for i, p in enumerate(self.last_anchor_poses)]
+            poses = [
+                self.last_anchor_poses[i] if (i < len(self.last_anchor_poses) and self.last_anchor_poses[i] is not None) else self.global_poses[i]
+                for i in range(len(self.submaps))
+            ]
         else:
             poses = self.global_poses
         return stitch_global_poses(n_cov, self.submaps, poses)
@@ -420,11 +586,10 @@ class InterlacedLoopMapSLAM:
         run_sor: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Build a deduplicated, outlier-cleaned XYZRGB point cloud from all submaps."""
-        imgs_np = [t.numpy() for t in self.submap_tensors]
         return build_clean_pointcloud(
             self.submaps,
             self.global_poses,
-            imgs_np,
+            self.anchor_u8,
             world_sim3=world_sim3,
             max_pts=self.cfg.max_map_points if max_pts is None else max_pts,
             voxel_size=self.cfg.voxel_size_m if voxel_size is None else voxel_size,
