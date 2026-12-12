@@ -93,6 +93,9 @@ class LiveSlamState:
         self.parallax_thresh = 0.075
         self.filter_reason = "ok"
         self.saved_msg = ""
+        self.recording = False
+        self.rec_frames = 0
+        self.rec_path = ""
 
         self.map_version = 0
         self.traj_xyz: list[list[float]] = []
@@ -104,10 +107,11 @@ class LiveSlamState:
         self.points_blob: bytes = struct.pack("<I", 0)
         self.live_jpeg: bytes = b""
 
-        # Control flags set by HTTP POST handlers, consumed by SLAM loop
+        # Control flags set by HTTP POST handlers, consumed by SLAM / capture loops
         self.solve_event = threading.Event()
         self.finish_event = threading.Event()
         self.reset_event = threading.Event()
+        self.record_toggle_event = threading.Event()
         self.stop_event = threading.Event()
 
     def clear_map_locked(self) -> None:
@@ -158,6 +162,9 @@ class LiveSlamState:
                 "filter_reason": self.filter_reason,
                 "elapsed_s": round(time.time() - self.start_time, 1),
                 "saved_msg": self.saved_msg,
+                "recording": self.recording,
+                "rec_frames": self.rec_frames,
+                "rec_path": self.rec_path,
                 "traj": self.traj_xyz,
                 "latest_c2w": self.latest_c2w,
                 "cam_c2w": self.cam_c2w,
@@ -260,6 +267,10 @@ def _start_http_server(state: LiveSlamState, host: str, port: int) -> _QuietThre
                 return
             if path == "/api/reset":
                 state.reset_event.set()
+                self._send_bytes(json.dumps({"ok": True}).encode("utf-8"), "application/json")
+                return
+            if path == "/api/record":
+                state.record_toggle_event.set()
                 self._send_bytes(json.dumps({"ok": True}).encode("utf-8"), "application/json")
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -421,12 +432,69 @@ def run_live_camera_ui(
     def _capture_loop() -> None:
         last_preview = 0.0
         last_push = -1e18
+        rec_writer: cv2.VideoWriter | None = None
+        rec_ts_file = None
+        rec_file_path: Path | None = None
+        rec_count = 0
+
+        def _stop_recording() -> None:
+            nonlocal rec_writer, rec_ts_file, rec_file_path, rec_count
+            if rec_writer is not None:
+                rec_writer.release()
+                rec_writer = None
+            if rec_ts_file is not None:
+                rec_ts_file.close()
+                rec_ts_file = None
+            if rec_file_path is not None:
+                msg = f"Recorded {rec_count} frames -> {rec_file_path}"
+                print(f"[live-ui] {msg}", flush=True)
+                with state.lock:
+                    state.recording = False
+                    state.rec_frames = rec_count
+                    state.saved_msg = msg
+                rec_file_path = None
+                rec_count = 0
+
         while not state.stop_event.is_set():
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 time.sleep(0.01)
                 continue
             now = time.time()
+
+            # Toggle raw 30fps video recording when requested from UI
+            if state.record_toggle_event.is_set():
+                state.record_toggle_event.clear()
+                if rec_writer is None:
+                    rec_dir = out_dir / "recordings"
+                    rec_dir.mkdir(parents=True, exist_ok=True)
+                    stamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    rec_file_path = rec_dir / f"walk_{stamp_str}.mp4"
+                    h_r, w_r = bgr.shape[:2]
+                    rec_writer = cv2.VideoWriter(
+                        str(rec_file_path),
+                        cv2.VideoWriter_fourcc(*"mp4v"),
+                        30.0,
+                        (w_r, h_r),
+                    )
+                    rec_ts_file = open(rec_dir / f"walk_{stamp_str}_timestamps.txt", "w")
+                    rec_count = 0
+                    with state.lock:
+                        state.recording = True
+                        state.rec_frames = 0
+                        state.rec_path = str(rec_file_path)
+                    print(f"[live-ui] Recording raw video -> {rec_file_path}", flush=True)
+                else:
+                    _stop_recording()
+
+            if rec_writer is not None:
+                rec_writer.write(bgr)
+                if rec_ts_file is not None:
+                    rec_ts_file.write(f"{rec_count} {now:.6f}\n")
+                rec_count += 1
+                if rec_count % 10 == 0:
+                    with state.lock:
+                        state.rec_frames = rec_count
 
             # Encode compact preview JPEG at ~8 Hz for silky live camera PiP
             if (now - last_preview) >= 0.12:
@@ -476,6 +544,7 @@ def run_live_camera_ui(
                 kf_queue.put_nowait((rgb, now, sharp))
             except queue.Full:
                 pass
+        _stop_recording()
         cap.release()
 
     with state.lock:
@@ -780,6 +849,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="btn-grp">
       <button class="btn warn" id="btn-solve" title="Solve buffered keyframes immediately">Solve</button>
       <button class="btn" id="btn-pause">Pause</button>
+      <button class="btn" id="btn-rec" title="Record raw 30fps camera video for offline analysis">Rec</button>
       <button class="btn primary" id="btn-save">Save</button>
       <button class="btn danger" id="btn-reset">Reset</button>
     </div>
@@ -1087,10 +1157,14 @@ async function pollState() {
     document.getElementById('m-pace').textContent = st.sec_per_kf > 0 ? st.sec_per_kf.toFixed(2) + 's/kf' : (st.min_dt.toFixed(2) + 's');
     document.getElementById('m-vram').textContent = st.vram_gib > 0 ? st.vram_gib.toFixed(1) + 'G' : '—';
 
-    // Pause button label
+    // Pause & Record button labels
     const pBtn = document.getElementById('btn-pause');
     pBtn.textContent = st.paused ? 'Resume' : 'Pause';
     pBtn.classList.toggle('warn', st.paused);
+
+    const rBtn = document.getElementById('btn-rec');
+    rBtn.textContent = st.recording ? `Stop Rec (${st.rec_frames}f)` : 'Rec';
+    rBtn.classList.toggle('danger', !!st.recording);
 
     // PiP badge & motion parallax bar
     const badge = document.getElementById('pip-badge');
@@ -1180,6 +1254,10 @@ document.getElementById('btn-solve').addEventListener('click', async () => {
 document.getElementById('btn-pause').addEventListener('click', async () => {
   await fetch('/api/pause', { method: 'POST' });
   pollState();
+});
+document.getElementById('btn-rec').addEventListener('click', async () => {
+  await fetch('/api/record', { method: 'POST' });
+  setTimeout(pollState, 150);
 });
 document.getElementById('btn-save').addEventListener('click', async () => {
   await fetch('/api/finish', { method: 'POST' });
