@@ -86,8 +86,6 @@ def main() -> None:
     ap.add_argument("--title", default=None)
     ap.add_argument("--fps", type=float, default=0.0, help="Optional max ingest FPS (0 = all frames, pair with --auto-keyframe)")
     ap.add_argument("--duration", type=float, default=0.0, help="Live camera capture duration in seconds (0 = until Ctrl-C)")
-    ap.add_argument("--ui", action="store_true", help="Launch live 3D WebUI for walking camera SLAM")
-    ap.add_argument("--ui-port", type=int, default=8796, help="Port for --ui live WebUI server")
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--auto-keyframe", action="store_true", help="Enable adaptive GPU-paced optical-flow keyframe selector")
     ap.add_argument("--long-side", type=int, default=512)
@@ -104,7 +102,6 @@ def main() -> None:
     ap.add_argument("--no-ply", action="store_true", help="Skip PLY point cloud export")
     ap.add_argument("--indoor", action="store_true", help="Disable sky mask & use 4cm indoor voxels")
     ap.add_argument("--drone", action="store_true", help="Use 22cm drone voxels & 95m max depth")
-    ap.add_argument("--calib", default=None, help="Optional OpenCV/ROS YAML camera calibration for live undistortion")
     ap.add_argument("--ref-csv", "--ref-gt", dest="ref_gt", default=None, help="Optional GT trajectory (CSV, TUM groundtruth.txt, EuRoC CSV, or KITTI XX.txt)")
     ap.add_argument("--dt-offset", type=float, default=0.0, help="Camera timestamp offset vs --ref-gt")
     args = ap.parse_args()
@@ -144,29 +141,6 @@ def main() -> None:
         max_depth_scale=95.0 if args.drone else (15.0 if args.indoor else 26.0),
     )
 
-    rectifier = None
-    if args.calib:
-        from loopmap_slam.calib import load_camera_rectifier
-
-        rectifier = load_camera_rectifier(args.calib)
-
-    if args.ui:
-        if fmt != "camera":
-            raise SystemExit("--ui currently requires a live camera source (e.g. /dev/video0 or 0).")
-        from loopmap_slam.live_ui import run_live_camera_ui
-
-        run_live_camera_ui(
-            args.input,
-            cfg,
-            out_dir,
-            port=args.ui_port,
-            max_fps=args.fps,
-            indoor=args.indoor,
-            no_ply=args.no_ply,
-            rectifier=rectifier,
-        )
-        return
-
     slam = InterlacedLoopMapSLAM(cfg)
 
     t_start = time.time()
@@ -183,7 +157,6 @@ def main() -> None:
                 max_fps=args.fps,
                 duration_s=args.duration,
                 filter_fn=lambda im, t, qp: slam.filter_frame(im, t, queue_pressure=qp),
-                rectifier=rectifier,
             ):
                 n_seen = raw_seen
                 upd = slam.add_frame(rgb, ts, pre_filtered_sharpness=sharp)
@@ -200,7 +173,7 @@ def main() -> None:
         n_seen = max(n_seen, slam.num_frames + slam.rejected_frames + slam.skipped_static_frames)
         slam.finish()
     else:
-        for rgb, ts in iter_input_frames(src, fmt=fmt, fps=args.fps, stride=args.stride, rectifier=rectifier):
+        for rgb, ts in iter_input_frames(src, fmt=fmt, fps=args.fps, stride=args.stride):
             n_seen += 1
             slam.add_frame(rgb, ts)
         slam.finish()

@@ -67,11 +67,7 @@ def detect_input_format(src: Path) -> str:
     return "images"
 
 
-def _iter_decoded_paths(
-    items: list[tuple[Path, float]],
-    workers: int = 4,
-    rectifier: Callable[[np.ndarray], np.ndarray] | None = None,
-) -> Iterator[tuple[np.ndarray, float]]:
+def _iter_decoded_paths(items: list[tuple[Path, float]], workers: int = 4) -> Iterator[tuple[np.ndarray, float]]:
     """Decode image files in a bounded parallel prefetch window so disk I/O overlaps with GPU SLAM."""
     if not items:
         return
@@ -81,10 +77,7 @@ def _iter_decoded_paths(
         im = cv2.imread(str(p), cv2.IMREAD_COLOR)
         if im is None:
             return None, ts
-        rgb = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
-        if rectifier is not None:
-            rgb = rectifier(rgb)
-        return rgb, ts
+        return cv2.cvtColor(im, cv2.COLOR_BGR2RGB), ts
 
     prefetch = max(8, workers * 4)
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -107,7 +100,6 @@ def iter_input_frames(
     fmt: str = "auto",
     fps: float = 0.0,
     stride: int = 1,
-    rectifier: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> Iterator[tuple[np.ndarray, float]]:
     """Yield ``(rgb_u8, timestamp_s)`` from TUM, EuRoC, KITTI, frames.csv, image folder, or video.
 
@@ -134,7 +126,7 @@ def iter_input_frames(
                 continue
             last_t = ts
             items.append((src / rel, ts))
-        yield from _iter_decoded_paths(items, rectifier=rectifier)
+        yield from _iter_decoded_paths(items)
         return
 
     if kind == "euroc":
@@ -155,7 +147,7 @@ def iter_input_frames(
                     continue
                 last_t = ts
                 items.append((cam_dir / row[1].strip(), ts))
-        yield from _iter_decoded_paths(items, rectifier=rectifier)
+        yield from _iter_decoded_paths(items)
         return
 
     if kind == "frames_csv":
@@ -169,7 +161,7 @@ def iter_input_frames(
                 continue
             last_t = ts
             items.append((src / "frames" / r["filename"], ts))
-        yield from _iter_decoded_paths(items, rectifier=rectifier)
+        yield from _iter_decoded_paths(items)
         return
 
     if kind in ("kitti", "images"):
@@ -194,7 +186,7 @@ def iter_input_frames(
                 continue
             last_t = ts
             items.append((p, ts))
-        yield from _iter_decoded_paths(items, rectifier=rectifier)
+        yield from _iter_decoded_paths(items)
         return
 
     # Video file
@@ -207,10 +199,7 @@ def iter_input_frames(
         if not ok:
             break
         if idx % step == 0:
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            if rectifier is not None:
-                rgb = rectifier(rgb)
-            yield rgb, idx / vid_fps
+            yield cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), idx / vid_fps
         idx += 1
     cap.release()
 
@@ -224,7 +213,6 @@ def iter_live_camera_frames(
     max_fps: float = 0.0,
     duration_s: float = 0.0,
     filter_fn: Callable[[np.ndarray, float, float], tuple[bool, float]] | None = None,
-    rectifier: Callable[[np.ndarray], np.ndarray] | None = None,
     stop_event: threading.Event | None = None,
     queue_size: int = 96,
 ) -> Iterator[tuple[np.ndarray, float, float | None, int]]:
@@ -276,8 +264,6 @@ def iter_live_camera_frames(
                 if min_dt > 0.0 and (ts - last_push) < min_dt:
                     continue
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                if rectifier is not None:
-                    rgb = rectifier(rgb)
                 sharp: float | None = None
                 if filter_fn is not None:
                     q_press = q.qsize() / max(1, queue_size)
