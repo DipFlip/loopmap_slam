@@ -226,3 +226,24 @@ def test_camera_calibration_yaml_and_rectifier_roundtrip(tmp_path=None):
         assert out.shape == img.shape
         assert out.dtype == np.uint8
         assert int(out.min()) > 100  # border-free crop has zero black edges
+
+
+def test_anchor_snaps_broken_odometry_double_room_on_short_run():
+    # 5-submap walk where odometry edge 1->2 suffered a catastrophic 4m + 45deg jump ("double room"),
+    # while the global anchor correctly aligns all 5 submaps cleanly.
+    gt = [(1.0, np.eye(3), np.array([float(i), 0.0, 0.0])) for i in range(5)]
+    bad_R = Rotation.from_euler("z", np.deg2rad(45.0)).as_matrix()
+    odom_edges = [
+        (0, 1, (1.0, np.eye(3), np.array([1.0, 0.0, 0.0])), 1.2),
+        (1, 2, (1.0, bad_R, np.array([5.0, 0.0, 0.0])), 1.0),  # broken odometry edge!
+        (2, 3, (1.0, np.eye(3), np.array([1.0, 0.0, 0.0])), 1.2),
+        (3, 4, (1.0, np.eye(3), np.array([1.0, 0.0, 0.0])), 1.2),
+    ]
+    snapped, valid = check_anchor_odom_consistency(gt, [0.02] * 5, [1.0] * 5, odom_edges)
+    assert len(snapped) == 1 and snapped[0][:2] == (1, 2)
+    # Single broken edge on 4 odom edges must NOT discard a valid global anchor pass
+    assert all(valid)
+    opt = optimize_anchor_backed_graph(5, gt, [1.5] * 5, odom_edges)
+    for m in range(5):
+        assert np.linalg.norm(opt[m][2] - gt[m][2]) < 0.05
+        assert rot_angle_deg(opt[m][1], gt[m][1]) < 1.0
