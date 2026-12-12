@@ -134,36 +134,55 @@ class KeyframeSelector:
             return True, 1.0
 
         dt = float(timestamp) - self._prev_ts
-        if dt < self.min_dt - 1e-4:
+        burst_min_dt = min(self.base_min_dt, 0.20)
+        if dt < burst_min_dt - 1e-4:
             return False, 0.0
 
         parallax = 0.0
         tracked_frac = 0.0
+        n_ok = 0
         if self._prev_pts is not None and len(self._prev_pts) >= 8:
-            nxt, status, _ = cv2.calcOpticalFlowPyrLK(
+            nxt, status, err = cv2.calcOpticalFlowPyrLK(
                 self._prev_gray,
                 gray,
                 self._prev_pts,
                 None,
                 winSize=(15, 15),
-                maxLevel=2,
+                maxLevel=3,
             )
-            if nxt is not None and status is not None:
-                ok = status.ravel() == 1
-                tracked_frac = float(ok.sum()) / float(len(self._prev_pts))
-                if int(ok.sum()) >= 6:
+            if nxt is not None and status is not None and err is not None:
+                ok = (status.ravel() == 1) & (err.ravel() < 25.0)
+                n_ok = int(ok.sum())
+                tracked_frac = float(n_ok) / float(len(self._prev_pts))
+                if n_ok >= 6:
                     disp = np.linalg.norm(nxt[ok, 0] - self._prev_pts[ok, 0], axis=1)
                     parallax = float(np.median(disp)) / max(self._diag, 1.0)
                 else:
-                    # Large jump / scene change where almost all tracks dropped
-                    parallax = 1.0
+                    # Large jump / scene change where almost all tracks dropped; verify real image change
+                    mad = float(np.mean(np.abs(gray.astype(np.float32) - self._prev_gray.astype(np.float32)))) / 255.0
+                    parallax = 1.0 if mad >= 0.045 else 0.0
         else:
             # Fallback normalized pixel diff when prior frame had few corners
             diff = float(np.mean(np.abs(gray.astype(np.float32) - self._prev_gray.astype(np.float32)))) / 255.0
             parallax = diff * 0.5
 
+        # Overlap-preservation burst: during rapid turns, accept before min_dt so adjacent frames keep overlap
+        if dt < self.min_dt - 1e-4:
+            burst_thresh = max(0.15, 1.6 * self.min_parallax_frac)
+            rapid_turn = (parallax >= burst_thresh) or (
+                tracked_frac < 0.35 and (parallax >= 0.06 or (n_ok < 6 and parallax >= 0.5))
+            )
+            if rapid_turn:
+                self._prev_gray = gray
+                self._prev_pts = self._detect_features(gray)
+                self._prev_ts = float(timestamp)
+                return True, parallax
+            return False, parallax
+
         timeout_hit = self.max_dt > 0.0 and dt >= self.max_dt
-        moved_enough = (parallax >= self.min_parallax_frac) or (tracked_frac < 0.48)
+        # Guard tracked_frac against stationary exposure/noise flicker (require genuine motion or scene change)
+        lost_tracks_motion = (tracked_frac < 0.48) and (parallax >= 0.035 or n_ok < 6 and parallax >= 0.5)
+        moved_enough = (parallax >= self.min_parallax_frac) or lost_tracks_motion
         if moved_enough or timeout_hit:
             self._prev_gray = gray
             self._prev_pts = self._detect_features(gray)

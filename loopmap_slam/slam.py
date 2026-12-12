@@ -147,6 +147,7 @@ class InterlacedLoopMapSLAM:
         self.global_poses: list[Sim3] = []
         self.last_anchor_poses: list[Sim3 | None] = []
         self._last_valid_anchor_weights: list[float] = []
+        self.last_anchor_valid_mask: list[bool] = []
         self._cum_path_len: list[float] = []
         self._next_window_start: int = 0
 
@@ -158,12 +159,14 @@ class InterlacedLoopMapSLAM:
         self._step_tr_sum: list[float] = []
         self._step_cnt: list[float] = []
 
-        # Telemetry
+        # Telemetry & per-solve durations (for steady-state pacing immune to idle/rolling solves)
         self.t_submaps: float = 0.0
         self.t_anchors: float = 0.0
         self.t_loops: float = 0.0
         self.t_align: float = 0.0
         self.t_opt: float = 0.0
+        self._submap_solve_s: list[float] = []
+        self._anchor_solve_s: list[float] = []
         self.anchor_updates: int = 0
         self.anchor_repairs: int = 0
         self.anchor_rejected_shattered: int = 0
@@ -178,6 +181,21 @@ class InterlacedLoopMapSLAM:
     @property
     def effective_max_anchors(self) -> int:
         return self._eff_max_anchors
+
+    @property
+    def steady_sec_per_kf(self) -> float:
+        """Steady-state GPU seconds per new keyframe (immune to extra rolling/idle solves)."""
+        if not self._submap_solve_s:
+            return 0.0
+        stride = max(1, self.cfg.window - self.cfg.overlap)
+        sub_s = float(np.median(self._submap_solve_s[-6:]))
+        sub_per_kf = sub_s / stride
+        if self._anchor_solve_s:
+            anc_s = float(np.median(self._anchor_solve_s[-3:]))
+            anc_per_kf = anc_s / max(1, self.cfg.anchor_every * stride)
+        else:
+            anc_per_kf = 0.35 * sub_per_kf
+        return sub_per_kf + anc_per_kf
 
     def filter_frame(
         self,
@@ -295,6 +313,14 @@ class InterlacedLoopMapSLAM:
         self._next_window_start = max(0, self.num_frames - self.cfg.overlap)
         return self._process_window(fidxs, force_anchor=force_anchor)
 
+    def run_global_anchor(self) -> SlamUpdate | None:
+        """Run a global interlaced anchor pass on existing submaps without creating a new submap."""
+        if len(self.submaps) < 4:
+            return None
+        upd = self._run_global_anchor_update()
+        self._update_keyframe_pacing()
+        return upd
+
     def finish(self) -> SlamUpdate | None:
         """Flush trailing buffered frames into a final submap and run a final interlaced anchor pass."""
         if self.num_frames == 0:
@@ -400,13 +426,9 @@ class InterlacedLoopMapSLAM:
     def _update_keyframe_pacing(self) -> None:
         if self._kf_selector is None or not self.submaps:
             return
-        covered = max(1, self.submaps[-1].frame_indices[-1] + 1)
-        gpu_total = self.t_submaps + self.t_anchors + self.t_loops + self.t_align + self.t_opt
-        # Before the first global anchor runs, include ~35% amortized anchor allowance
-        if self.anchor_updates == 0:
-            est_sec_per_kf = (gpu_total / covered) * 1.35
-        else:
-            est_sec_per_kf = gpu_total / covered
+        est_sec_per_kf = self.steady_sec_per_kf
+        if est_sec_per_kf <= 0.0:
+            return
         with self._kf_lock:
             self._kf_selector.update_compute_budget(est_sec_per_kf)
 
@@ -426,7 +448,8 @@ class InterlacedLoopMapSLAM:
             )
             if self.cfg.device.startswith("cuda"):
                 torch.cuda.synchronize()
-        self.t_submaps += time.time() - t0
+        sub_dt = time.time() - t0
+        self.t_submaps += sub_dt
 
         rec = looped.primary
         dep_m = rec.depth.cpu().numpy()
@@ -467,13 +490,19 @@ class InterlacedLoopMapSLAM:
                 T_c, rel_c, rot_c, n_inl = align_submap_to_anchor_consensus(prev, sm, shared, seed=100 + m)
                 if n_inl >= 2 and (rel_c < rel_err or rot_c < rot_err):
                     T_prev_curr, rel_err, rot_err = T_c, rel_c, rot_c
-            odom_w = float(np.clip(0.025 / max(rel_err, 0.012), 0.6, 2.2))
+            odom_w = float(np.clip(0.025 / max(rel_err, 0.012), 0.15, 2.2))
+            if rot_err > 12.0:
+                odom_w *= 0.5
             self.odom_edges.append((m - 1, m, T_prev_curr, odom_w))
             self.odom_poses.append(sim3_compose(self.odom_poses[m - 1], T_prev_curr))
             self.global_poses.append(sim3_compose(self.global_poses[m - 1], T_prev_curr))
             step_d = float(np.linalg.norm(self.global_poses[m][2] - self.global_poses[m - 1][2]))
             self._cum_path_len.append(self._cum_path_len[-1] + step_d)
-            self.t_align += time.time() - ta0
+            align_dt = time.time() - ta0
+            self.t_align += align_dt
+            self._submap_solve_s.append(sub_dt + align_dt)
+        if m == 0:
+            self._submap_solve_s.append(sub_dt)
 
         # 3. Long-horizon DINOv3 loop bridges (only active once mission exceeds loop_bridge_min_submaps)
         n_loops = self._maybe_detect_loop_bridges(m)
@@ -558,6 +587,7 @@ class InterlacedLoopMapSLAM:
         return a_poses, a_weights, a_rel_errs, a_rot_errs
 
     def _run_global_anchor_update(self) -> SlamUpdate:
+        t_anc_start = time.time()
         cnt = np.maximum(np.asarray(self._step_cnt, dtype=np.float64), 1.0)
         step_rot = np.asarray(self._step_rot_sum, dtype=np.float64) / cnt
         step_tr = np.asarray(self._step_tr_sum, dtype=np.float64) / cnt
@@ -631,10 +661,14 @@ class InterlacedLoopMapSLAM:
             w_loop=self.cfg.w_loop,
         )
         self.t_opt += time.time() - to0
+        self._anchor_solve_s.append(time.time() - t_anc_start)
         if not shattered:
             self.last_anchor_poses = a_poses
             self._last_valid_anchor_weights = use_weights
+            self.last_anchor_valid_mask = list(valid_mask)
             self.last_anchor_fidxs = list(anc_fidxs)
+        else:
+            self.last_anchor_valid_mask = []
         self.final_anchor_count = len(anc_fidxs)
         self.last_snapped_gaps = len(snapped_gaps)
         self.last_gated_submaps = sum(1 for ok in valid_mask if not ok)
@@ -683,11 +717,17 @@ class InterlacedLoopMapSLAM:
         run_sor: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Build a deduplicated, outlier-cleaned XYZRGB point cloud from all submaps."""
+        if self.last_anchor_valid_mask:
+            n_pad = max(0, len(self.submaps) - len(self.last_anchor_valid_mask))
+            submap_valid: list[bool] | None = list(self.last_anchor_valid_mask[: len(self.submaps)]) + [True] * n_pad
+        else:
+            submap_valid = None
         return build_clean_pointcloud(
             self.submaps,
             self.global_poses,
             self.anchor_u8,
             world_sim3=world_sim3,
+            submap_valid=submap_valid,
             max_pts=self.cfg.max_map_points if max_pts is None else max_pts,
             voxel_size=self.cfg.voxel_size_m if voxel_size is None else voxel_size,
             filter_sky=self.cfg.filter_sky if filter_sky is None else filter_sky,

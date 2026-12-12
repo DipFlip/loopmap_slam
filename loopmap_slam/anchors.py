@@ -30,8 +30,11 @@ def select_motion_aware_anchors(
     n_seen = max(sm.frame_indices[-1] for sm in submaps) + 1
     if n_seen <= 1:
         return [0]
+    if n_seen <= max_anchors:
+        return list(range(n_seen))
 
-    du = (step_rot_deg[: n_seen - 1] / 25.0) + (step_norm_trans[: n_seen - 1] / 0.25) + 0.15
+    raw_motion = (step_rot_deg[: n_seen - 1] / 25.0) + (step_norm_trans[: n_seen - 1] / 0.25)
+    du = np.minimum(raw_motion, 3.0) + 0.20
     U = np.concatenate([[0.0], np.cumsum(du)])
 
     picked_set: set[int] = set()
@@ -75,6 +78,27 @@ def select_motion_aware_anchors(
                     in_sm.append(best)
 
     picked = sorted(picked_set)
+    # Fill unused anchor budget (e.g. after dense-turn collisions) by splitting the largest U-gaps
+    while len(picked) < n_target:
+        best_gap = -1.0
+        best_frame = -1
+        for a, b in zip(picked[:-1], picked[1:]):
+            if b - a <= 1:
+                continue
+            gap = float(U[b] - U[a])
+            if gap > best_gap:
+                mid_u = 0.5 * (float(U[a]) + float(U[b]))
+                i0 = a + 1 + int(np.argmin(np.abs(U[a + 1 : b] - mid_u)))
+                lo = max(a + 1, i0 - 1)
+                hi = min(b, i0 + 2)
+                cand = max(range(lo, hi), key=lambda j: float(sharpness[j]))
+                best_gap = gap
+                best_frame = cand
+        if best_frame < 0:
+            break
+        picked_set.add(best_frame)
+        picked = sorted(picked_set)
+
     # Trim smallest-turnover interior frames if extra_frames/submap guarantees pushed above budget
     while len(picked) > max_anchors:
         best_drop = None

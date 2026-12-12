@@ -251,3 +251,93 @@ def test_anchor_snaps_broken_odometry_double_room_on_short_run():
     for m in range(5):
         assert np.linalg.norm(opt[m][2] - gt[m][2]) < 0.05
         assert rot_angle_deg(opt[m][1], gt[m][1]) < 1.0
+
+
+def test_keyframe_selector_blocks_static_flicker_and_allows_rapid_turn_burst():
+    import cv2
+
+    rng = np.random.default_rng(7)
+    base = np.full((180, 240, 3), 35, dtype=np.uint8)
+    for _ in range(90):
+        cx, cy = int(rng.integers(10, 230)), int(rng.integers(10, 170))
+        rad = int(rng.integers(4, 14))
+        col = tuple(int(c) for c in rng.integers(80, 240, size=3))
+        cv2.circle(base, (cx, cy), rad, col, -1)
+
+    sel = KeyframeSelector(min_parallax_frac=0.075, min_dt=0.25)
+    sel.update_compute_budget(0.9)  # pushes min_dt > 1.0s
+    assert sel.min_dt > 0.9
+
+    ok0, _ = sel.should_accept(base, 0.0)
+    assert ok0
+
+    # Mild brightness flicker + sensor noise while stationary must NOT leak a false keyframe
+    flicker = np.clip(base.astype(np.int16) + 8 + rng.integers(-4, 5, base.shape), 0, 255).astype(np.uint8)
+    ok_flick, _ = sel.should_accept(flicker, 1.5)
+    assert not ok_flick
+
+    # Large rapid camera shift at dt=0.30s (< min_dt=1.03s) MUST trigger overlap burst
+    sel_burst = KeyframeSelector(min_parallax_frac=0.075, min_dt=0.25)
+    sel_burst.update_compute_budget(0.9)
+    assert sel_burst.should_accept(base, 0.0)[0]
+    big_shift = np.roll(base, shift=50, axis=1)
+    ok_burst, _ = sel_burst.should_accept(big_shift, 0.30)
+    assert ok_burst
+
+
+def test_anchors_use_full_budget_with_static_prefix_and_fast_tail():
+    submaps = [
+        Submap(i, list(range(i * 5, i * 5 + 16)), np.zeros((16, 4, 4), np.float32), np.zeros((16, 3, 3), np.float32), np.ones((16, 4, 4), np.float16), np.ones((16, 4, 4), bool))
+        for i in range(12)
+    ]
+    n_seen = submaps[-1].frame_indices[-1] + 1  # 71 frames
+    step_rot = np.zeros(n_seen - 1, dtype=np.float64)
+    step_tr = np.zeros(n_seen - 1, dtype=np.float64)
+    # First 40 frames stationary, last 30 frames fast turns
+    step_rot[40:] = 45.0
+    step_tr[40:] = 0.4
+    sharp = np.full(n_seen, 100.0)
+
+    # When budget >= n_seen, every frame must be selected
+    anc_all = select_motion_aware_anchors(submaps, step_rot, step_tr, sharp, max_anchors=80)
+    assert anc_all == list(range(n_seen))
+
+    # When budget < n_seen, full budget must be used without dropping collisions
+    anc_64 = select_motion_aware_anchors(submaps, step_rot, step_tr, sharp, max_anchors=64)
+    assert len(anc_64) == 64
+
+
+def test_build_clean_pointcloud_skips_gated_scale_outlier_and_deduplicates_owner():
+    from loopmap_slam.mapping import build_clean_pointcloud
+
+    H, W = 16, 16
+    K = np.array([[16.0, 0.0, 8.0], [0.0, 16.0, 8.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+    def make_sm(idx, fidxs, depth_val):
+        n = len(fidxs)
+        c2w = np.repeat(np.eye(4, dtype=np.float32)[None], n, axis=0)
+        Ks = np.repeat(K[None], n, axis=0)
+        dep = np.full((n, H, W), depth_val, dtype=np.float16)
+        vm = np.ones((n, H, W), dtype=bool)
+        return Submap(idx, fidxs, c2w, Ks, dep, vm)
+
+    # 4 submaps: sm 0 is gated & 5x scale-diverged; sm 1..3 are valid at scale 1.0 & depth 1.0
+    submaps = [
+        make_sm(0, [0, 1, 2, 3], 1.5),
+        make_sm(1, [2, 3, 4, 5], 1.0),
+        make_sm(2, [4, 5, 6, 7], 1.0),
+        make_sm(3, [6, 7, 8, 9], 1.0),
+    ]
+    poses = [
+        (5.0, np.eye(3), np.zeros(3)),
+        (1.0, np.eye(3), np.zeros(3)),
+        (1.0, np.eye(3), np.zeros(3)),
+        (1.0, np.eye(3), np.zeros(3)),
+    ]
+    imgs = [np.full((H, W, 3), 120, dtype=np.uint8) for _ in range(10)]
+    pts, _ = build_clean_pointcloud(
+        submaps, poses, imgs, submap_valid=[False, True, True, True], filter_sky=False, run_sor=False
+    )
+    assert len(pts) > 0
+    # Gated 5x ghost at z=7.5 must be completely excluded; all points stay near z=1.0
+    assert float(pts[:, 2].max()) < 1.5

@@ -50,6 +50,7 @@ def build_clean_pointcloud(
     images_hwc_u8: Sequence[np.ndarray],
     *,
     world_sim3: Sim3 | None = None,
+    submap_valid: Sequence[bool] | None = None,
     max_pts: int = 500_000,
     voxel_size: float = 0.06,
     filter_sky: bool = True,
@@ -57,31 +58,86 @@ def build_clean_pointcloud(
     run_sor: bool = True,
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fuse submap depth maps into a deduplicated, outlier-cleaned XYZRGB point cloud."""
+    """Fuse submap depth maps into a deduplicated, outlier-cleaned XYZRGB point cloud.
+
+    Each global keyframe is backprojected once from its single best-aligned, most centered
+    submap to prevent overlapping submaps from ghosting/doubling walls and ceilings.
+    """
     if not submaps:
         return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.uint8)
 
     sim3_s, sim3_R, sim3_t = world_sim3 if world_sim3 is not None else (1.0, np.eye(3), np.zeros(3))
     rng = np.random.default_rng(seed)
-    per_sm = max(2000, int((max_pts * 1.6) / max(1, len(submaps))))
+
+    # Identify valid/consistent submap scales so gated or scale-diverged submaps don't ghost the map
+    has_valid_mask = submap_valid is not None and any(submap_valid[: len(submaps)])
+    ref_scales = [
+        float(p[0])
+        for m, p in enumerate(global_submap_poses[: len(submaps)])
+        if float(p[0]) > 1e-6 and (not has_valid_mask or (m < len(submap_valid) and submap_valid[m]))  # type: ignore[index]
+    ]
+    med_scale = float(np.median(ref_scales)) if ref_scales else 1.0
+
+    # Assign each unique global keyframe to the single best owning (submap_idx, local_idx)
+    frame_owner: dict[int, tuple[tuple[int, int, float, int, int], int, int]] = {}
+    for m, (sm, (s_m, _, _)) in enumerate(zip(submaps, global_submap_poses)):
+        is_valid = bool(submap_valid[m]) if (submap_valid is not None and m < len(submap_valid)) else True
+        scale_ok = (0.35 * med_scale <= float(s_m) <= 2.8 * med_scale) if med_scale > 1e-6 else True
+        if has_valid_mask and (not is_valid) and (not scale_ok) and len(submaps) >= 4:
+            continue
+        n_f = len(sm.frame_indices)
+        mid = 0.5 * (n_f - 1)
+        for loc_i, glob_i in enumerate(sm.frame_indices):
+            centeredness = -abs(loc_i - mid) / max(n_f, 1)
+            score = (int(is_valid), int(scale_ok), centeredness, n_f, m)
+            prev = frame_owner.get(glob_i)
+            if prev is None or score > prev[0]:
+                frame_owner[glob_i] = (score, m, loc_i)
+
+    if not frame_owner:
+        for m, sm in enumerate(submaps):
+            for loc_i, glob_i in enumerate(sm.frame_indices):
+                frame_owner[glob_i] = ((1, 1, 0.0, len(sm.frame_indices), m), m, loc_i)
+
+    # Group owned frames by submap to reuse meshgrids/transforms cleanly
+    owned_by_sm: dict[int, list[tuple[int, int]]] = {}
+    for glob_i, (_, m, loc_i) in sorted(frame_owner.items()):
+        owned_by_sm.setdefault(m, []).append((loc_i, glob_i))
+
+    # In scale-free monocular mode, compute median scene depth to clip extreme far-tail depth spikes
+    mono_max_depth = float("inf")
+    if world_sim3 is None:
+        sample_meds: list[float] = []
+        for m, pairs in owned_by_sm.items():
+            sm = submaps[m]
+            s_tot = sim3_s * float(global_submap_poses[m][0])
+            for loc_i, _ in pairs:
+                vm = sm.valid_mask[loc_i]
+                if vm.any():
+                    sample_meds.append(float(np.median(sm.depth[loc_i][vm].astype(np.float32))) * s_tot)
+        if sample_meds:
+            mono_max_depth = max(4.5 * float(np.median(sample_meds)), 1e-2)
+
+    per_fr = max(250, int((max_pts * 1.6) / max(1, len(frame_owner))))
     all_pts, all_cols = [], []
     k_sky = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 
-    for sm, (s_m, R_m, t_m) in zip(submaps, global_submap_poses):
+    for m, pairs in owned_by_sm.items():
+        sm = submaps[m]
+        s_m, R_m, t_m = global_submap_poses[m]
         s_tot = sim3_s * s_m
         R_tot = sim3_R @ R_m
         t_tot = sim3_s * (sim3_R @ t_m) + sim3_t
-        per_fr = max(200, per_sm // max(1, len(sm.frame_indices)))
         H, W = sm.depth.shape[1], sm.depth.shape[2]
         uu, vv = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
 
-        for loc_i, glob_i in enumerate(sm.frame_indices):
+        for loc_i, glob_i in pairs:
             v = sm.valid_mask[loc_i].copy()
             d_w = sm.depth[loc_i].astype(np.float32) * s_tot
             if world_sim3 is not None:
                 v &= (d_w > 0.35) & (d_w < max_depth)
             else:
-                v &= d_w > 1e-3
+                v &= (d_w > 1e-3) & (d_w < mono_max_depth)
 
             rgb_u8 = images_hwc_u8[glob_i]
             if rgb_u8.shape[0] != H or rgb_u8.shape[1] != W:
