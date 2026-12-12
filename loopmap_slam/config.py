@@ -49,10 +49,10 @@ class SlamConfig:
     max_green_frac: float = 0.35
     min_laplacian_var: float = 10.0
 
-    # Optional visual-motion keyframe selector (auto-skips stationary/redundant raw video frames)
+    # Optional adaptive visual-motion keyframe selector (self-paces to GPU speed)
     auto_keyframe: bool = False
-    min_parallax_frac: float = 0.045  # Median optical-flow shift as fraction of image diagonal
-    min_keyframe_dt: float = 0.15     # Seconds between accepted keyframes
+    min_parallax_frac: float = 0.075  # Base median optical-flow shift as fraction of image diagonal
+    min_keyframe_dt: float = 0.25     # Base min seconds between keyframes (auto-scales up if GPU lags)
     max_keyframe_dt: float = 0.0      # Force keyframe after N seconds even if static (0 = skip static)
 
     # Optional IMU motion gating (skips stationary keyframes when IMU data is provided)

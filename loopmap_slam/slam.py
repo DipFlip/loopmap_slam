@@ -327,6 +327,18 @@ class InterlacedLoopMapSLAM:
         self.t_loops += time.time() - t0
         return added
 
+    def _update_keyframe_pacing(self) -> None:
+        if self._kf_selector is None or not self.submaps:
+            return
+        covered = max(1, self.submaps[-1].frame_indices[-1] + 1)
+        gpu_total = self.t_submaps + self.t_anchors + self.t_loops + self.t_align + self.t_opt
+        # Before the first global anchor runs, include ~35% amortized anchor allowance
+        if self.anchor_updates == 0:
+            est_sec_per_kf = (gpu_total / covered) * 1.35
+        else:
+            est_sec_per_kf = gpu_total / covered
+        self._kf_selector.update_compute_budget(est_sec_per_kf)
+
     def _process_window(self, fidxs: list[int], *, force_anchor: bool) -> SlamUpdate:
         self._ensure_warmup()
         m = len(self.submaps)
@@ -396,8 +408,10 @@ class InterlacedLoopMapSLAM:
         if should_anchor and len(self.submaps) >= 4:
             upd = self._run_global_anchor_update()
             upd.loop_closures_added = n_loops
+            self._update_keyframe_pacing()
             return upd
 
+        self._update_keyframe_pacing()
         return SlamUpdate(
             submap_idx=m,
             anchor_updated=False,

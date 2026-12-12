@@ -107,6 +107,13 @@ def test_keyframe_selector_skips_static_and_accepts_motion():
     # Meaningful 24px shift (~6% of diagonal) -> accepted
     assert sel.should_accept(canvas[:, 24:344], 1.5)[0]
 
+    # Slower GPU compute feedback (e.g. 0.5 s/kf on an edge GPU) automatically raises min_dt & parallax
+    sel.update_compute_budget(0.50)
+    assert sel.min_dt >= 0.55
+    assert sel.min_parallax_frac > sel.base_parallax_frac
+    # Frame only 0.2s later is now skipped to maintain realtime pacing
+    assert not sel.should_accept(canvas[:, 60:380], 1.7)[0]
+
 
 def test_frame_consensus_rejects_outlier_anchor():
     T_true = (1.4, Rotation.from_euler("xyz", [0.2, -0.1, 0.7]).as_matrix(), np.array([1.0, -2.0, 0.5]))

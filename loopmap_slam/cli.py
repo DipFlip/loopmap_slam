@@ -85,8 +85,7 @@ def main() -> None:
     ap.add_argument("--title", default=None)
     ap.add_argument("--fps", type=float, default=0.0, help="Optional max ingest FPS (0 = all frames, pair with --auto-keyframe)")
     ap.add_argument("--stride", type=int, default=1)
-    ap.add_argument("--auto-keyframe", action="store_true", help="Enable visual-motion parallax keyframe selector (auto-skips static frames)")
-    ap.add_argument("--min-parallax", type=float, default=0.045, help="Optical-flow parallax threshold for --auto-keyframe")
+    ap.add_argument("--auto-keyframe", action="store_true", help="Enable adaptive GPU-paced optical-flow keyframe selector")
     ap.add_argument("--long-side", type=int, default=512)
     ap.add_argument("--anchor-long-side", type=int, default=384)
     ap.add_argument("--window", type=int, default=32)
@@ -134,7 +133,6 @@ def main() -> None:
         enable_loop_bridges=not args.no_loop_bridges,
         filter_bad_frames=not args.no_filter,
         auto_keyframe=args.auto_keyframe,
-        min_parallax_frac=args.min_parallax,
         voxel_size_m=0.22 if args.drone else (0.04 if args.indoor else 0.06),
         filter_sky=not args.indoor,
         max_depth_scale=95.0 if args.drone else (15.0 if args.indoor else 26.0),

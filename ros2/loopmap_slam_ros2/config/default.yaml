@@ -8,9 +8,7 @@ loopmap_slam_node:
 
     checkpoint: "facebook/loopmap"     # Local .safetensors path or HF Hub repo ID
     device: "cuda"
-    target_hz: 5.0                     # Max pre-filter rate fed into auto_keyframe selector
-    auto_keyframe: true                # Visual optical-flow keyframe selector (auto-skips static frames)
-    min_parallax_frac: 0.045
+    auto_keyframe: true                # Adaptive GPU-paced optical-flow keyframing (skips static frames)
     long_side: 512
     anchor_long_side: 384
     window: 32

@@ -64,20 +64,23 @@ def is_imu_moving(
 
 
 class KeyframeSelector:
-    """Fast (<1 ms) visual-motion keyframe selector using sparse Lucas-Kanade optical flow.
+    """Fast (<1 ms) adaptive visual-motion keyframe selector using sparse Lucas-Kanade optical flow.
 
-    Allows feeding raw 10-60 Hz cameras, videos, or ROS 2 topics without manual stride tuning:
-    automatically skips stationary/redundant frames and triggers denser keyframes through turns.
+    Automatically skips stationary/redundant frames and self-paces its effective interval and
+    parallax threshold from the measured GPU compute time per keyframe (so fast desktop GPUs
+    and slower edge GPUs like Jetson Orin stay realtime with the same defaults).
     """
 
     def __init__(
         self,
         *,
-        min_parallax_frac: float = 0.045,
-        min_dt: float = 0.15,
+        min_parallax_frac: float = 0.075,
+        min_dt: float = 0.25,
         max_dt: float = 0.0,
         track_width: int = 160,
     ):
+        self.base_parallax_frac = float(min_parallax_frac)
+        self.base_min_dt = float(min_dt)
         self.min_parallax_frac = float(min_parallax_frac)
         self.min_dt = float(min_dt)
         self.max_dt = float(max_dt)
@@ -87,11 +90,27 @@ class KeyframeSelector:
         self._prev_pts: np.ndarray | None = None
         self._prev_ts: float = -1e18
         self._diag: float = 1.0
+        self._ema_sec_per_kf: float = 0.0
 
     def reset(self) -> None:
         self._prev_gray = None
         self._prev_pts = None
         self._prev_ts = -1e18
+        self._ema_sec_per_kf = 0.0
+        self.min_dt = self.base_min_dt
+        self.min_parallax_frac = self.base_parallax_frac
+
+    def update_compute_budget(self, sec_per_kf: float, *, queue_pressure: float = 0.0) -> None:
+        """Self-pace keyframe interval & parallax to match measured GPU compute throughput."""
+        if not np.isfinite(sec_per_kf) or sec_per_kf <= 0.0:
+            return
+        self._ema_sec_per_kf = sec_per_kf if self._ema_sec_per_kf <= 0.0 else (0.7 * self._ema_sec_per_kf + 0.3 * sec_per_kf)
+        # Keep ~15% realtime headroom (plus mild scaling if a live ROS queue is backing up)
+        pressure_mult = 1.0 + 0.5 * float(np.clip(queue_pressure, 0.0, 1.0))
+        target_dt = 1.15 * self._ema_sec_per_kf * pressure_mult
+        self.min_dt = float(max(self.base_min_dt, target_dt))
+        ratio = self.min_dt / max(self.base_min_dt, 1e-3)
+        self.min_parallax_frac = float(self.base_parallax_frac * np.clip(np.sqrt(ratio), 1.0, 2.0))
 
     def _to_small_gray(self, rgb_u8: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY) if rgb_u8.ndim == 3 else rgb_u8

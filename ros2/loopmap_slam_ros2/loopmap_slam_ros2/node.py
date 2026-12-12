@@ -91,9 +91,7 @@ class LoopMapSlamNode(Node):
 
         self.declare_parameter("checkpoint", "facebook/loopmap")
         self.declare_parameter("device", "cuda")
-        self.declare_parameter("target_hz", 5.0)
         self.declare_parameter("auto_keyframe", True)
-        self.declare_parameter("min_parallax_frac", 0.045)
         self.declare_parameter("long_side", 512)
         self.declare_parameter("anchor_long_side", 384)
         self.declare_parameter("window", 32)
@@ -116,7 +114,6 @@ class LoopMapSlamNode(Node):
         self.map_frame = str(self.get_parameter("map_frame").value)
         self.camera_frame = str(self.get_parameter("camera_frame").value)
         self.publish_tf = bool(self.get_parameter("publish_tf").value)
-        self.target_hz = float(self.get_parameter("target_hz").value)
         self.publish_points = bool(self.get_parameter("publish_points").value)
         self.max_publish_points = int(self.get_parameter("max_publish_points").value)
         self.output_ply = str(self.get_parameter("output_ply").value)
@@ -134,7 +131,6 @@ class LoopMapSlamNode(Node):
             anchor_every=int(self.get_parameter("anchor_every").value),
             enable_loop_bridges=bool(self.get_parameter("enable_loop_bridges").value),
             auto_keyframe=bool(self.get_parameter("auto_keyframe").value),
-            min_parallax_frac=float(self.get_parameter("min_parallax_frac").value),
             filter_bad_frames=bool(self.get_parameter("filter_bad_frames").value),
             imu_gyro_rms_thresh=float(self.get_parameter("imu_gyro_rms_thresh").value),
             imu_accel_std_thresh=float(self.get_parameter("imu_accel_std_thresh").value),
@@ -172,7 +168,7 @@ class LoopMapSlamNode(Node):
         # Dedicated GPU inference worker thread
         self._worker = threading.Thread(target=self._worker_loop, daemon=True)
         self._worker.start()
-        self.get_logger().info(f"LoopMap-SLAM node ready (subscribing to {image_topic} @ <= {self.target_hz:.1f} Hz)")
+        self.get_logger().info(f"LoopMap-SLAM node ready (subscribing to {image_topic}, auto_keyframe={self.cfg.auto_keyframe})")
 
     def _on_imu(self, msg: Imu) -> None:
         ts = _stamp_to_sec(msg.header.stamp)
@@ -199,7 +195,8 @@ class LoopMapSlamNode(Node):
 
     def _on_image(self, msg: Image) -> None:
         ts = _stamp_to_sec(msg.header.stamp)
-        if self.target_hz > 0.0 and (ts - self._last_ingested_ts) < (1.0 / self.target_hz):
+        # Lightweight pre-throttle at 10 Hz when auto_keyframe is on (adaptive pacing runs inside SLAM)
+        if (ts - self._last_ingested_ts) < 0.10:
             return
         if not self._imu_indicates_motion(ts):
             return
@@ -209,10 +206,16 @@ class LoopMapSlamNode(Node):
             self.get_logger().warn(f"cv_bridge conversion failed: {exc}")
             return
         self._last_ingested_ts = ts
+        # Keep only fresh frames if GPU worker is momentarily busy during an anchor update
+        if self._frame_queue.full():
+            try:
+                self._frame_queue.get_nowait()
+            except queue.Empty:
+                pass
         try:
             self._frame_queue.put_nowait((rgb, ts))
         except queue.Full:
-            pass  # Drop oldest/incoming frame rather than blocking ROS executor
+            pass
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -224,6 +227,13 @@ class LoopMapSlamNode(Node):
                 break
             rgb, ts = item
             with self._slam_lock:
+                # Feed live queue fill fraction as backpressure so slower GPUs (e.g. Orin) self-pace cleanly
+                if self.slam._kf_selector is not None and self.slam.submaps:
+                    q_press = self._frame_queue.qsize() / max(1, self._frame_queue.maxsize)
+                    if q_press > 0.15:
+                        self.slam._kf_selector.update_compute_budget(
+                            self.slam._kf_selector._ema_sec_per_kf or 0.25, queue_pressure=q_press
+                        )
                 upd = self.slam.add_frame(rgb, ts)
                 if upd is not None:
                     self._publish_state(upd.anchor_updated)

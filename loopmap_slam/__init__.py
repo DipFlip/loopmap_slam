@@ -14,4 +14,4 @@ __all__ = [
     "write_kitti_trajectory",
     "write_tum_trajectory",
 ]
-__version__ = "0.2.0"
+__version__ = "0.2.1"

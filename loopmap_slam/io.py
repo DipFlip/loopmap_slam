@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from pathlib import Path
 from typing import Iterator
@@ -52,6 +53,33 @@ def detect_input_format(src: Path) -> str:
     return "images"
 
 
+def _iter_decoded_paths(items: list[tuple[Path, float]], workers: int = 4) -> Iterator[tuple[np.ndarray, float]]:
+    """Decode image files in a bounded parallel prefetch window so disk I/O overlaps with GPU SLAM."""
+    if not items:
+        return
+
+    def _read(item: tuple[Path, float]) -> tuple[np.ndarray | None, float]:
+        p, ts = item
+        im = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        if im is None:
+            return None, ts
+        return cv2.cvtColor(im, cv2.COLOR_BGR2RGB), ts
+
+    prefetch = max(8, workers * 4)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        buf = [ex.submit(_read, item) for item in items[:prefetch]]
+        next_i = prefetch
+        head = 0
+        while head < len(buf):
+            rgb, ts = buf[head].result()
+            head += 1
+            if next_i < len(items):
+                buf.append(ex.submit(_read, items[next_i]))
+                next_i += 1
+            if rgb is not None:
+                yield rgb, ts
+
+
 def iter_input_frames(
     src: Path,
     *,
@@ -68,6 +96,7 @@ def iter_input_frames(
     min_dt = (1.0 / fps - 1e-4) if fps > 0.0 else 0.0
 
     if kind == "tum":
+        items: list[tuple[Path, float]] = []
         last_t = -1e18
         idx = 0
         for line in (src / "rgb.txt").read_text().splitlines():
@@ -81,14 +110,14 @@ def iter_input_frames(
             idx += 1
             if min_dt > 0.0 and (ts - last_t) < min_dt:
                 continue
-            im = cv2.imread(str(src / rel), cv2.IMREAD_COLOR)
-            if im is not None:
-                last_t = ts
-                yield cv2.cvtColor(im, cv2.COLOR_BGR2RGB), ts
+            last_t = ts
+            items.append((src / rel, ts))
+        yield from _iter_decoded_paths(items)
         return
 
     if kind == "euroc":
         cam_dir = src / "mav0" / "cam0" / "data"
+        items = []
         last_t = -1e18
         idx = 0
         with open(src / "mav0" / "cam0" / "data.csv") as f:
@@ -102,24 +131,23 @@ def iter_input_frames(
                 idx += 1
                 if min_dt > 0.0 and (ts - last_t) < min_dt:
                     continue
-                im = cv2.imread(str(cam_dir / row[1].strip()), cv2.IMREAD_COLOR)
-                if im is not None:
-                    last_t = ts
-                    yield cv2.cvtColor(im, cv2.COLOR_BGR2RGB), ts
+                last_t = ts
+                items.append((cam_dir / row[1].strip(), ts))
+        yield from _iter_decoded_paths(items)
         return
 
     if kind == "frames_csv":
         with open(src / "frames.csv") as f:
             rows = list(csv.DictReader(f))
+        items = []
         last_t = -1e18
         for r in rows[::stride]:
             ts = float(r["header_stamp"])
             if min_dt > 0.0 and (ts - last_t) < min_dt:
                 continue
-            im = cv2.imread(str(src / "frames" / r["filename"]), cv2.IMREAD_COLOR)
-            if im is not None:
-                last_t = ts
-                yield cv2.cvtColor(im, cv2.COLOR_BGR2RGB), ts
+            last_t = ts
+            items.append((src / "frames" / r["filename"], ts))
+        yield from _iter_decoded_paths(items)
         return
 
     if kind in ("kitti", "images"):
@@ -136,16 +164,15 @@ def iter_input_frames(
             img_dir = src
             nom_fps = fps if fps > 0.0 else 2.0
         paths = sorted(p for p in img_dir.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png"))
+        items = []
         last_t = -1e18
         for idx, p in enumerate(paths[::stride]):
-            # Use numeric stem for KITTI timestamps when present
             ts = (int(p.stem) / nom_fps) if (kind == "kitti" and p.stem.isdigit()) else (idx * stride / max(nom_fps, 1e-3))
             if kind != "images" and min_dt > 0.0 and (ts - last_t) < min_dt:
                 continue
-            im = cv2.imread(str(p), cv2.IMREAD_COLOR)
-            if im is not None:
-                last_t = ts
-                yield cv2.cvtColor(im, cv2.COLOR_BGR2RGB), ts
+            last_t = ts
+            items.append((p, ts))
+        yield from _iter_decoded_paths(items)
         return
 
     # Video file
