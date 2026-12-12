@@ -110,7 +110,7 @@ class KeyframeSelector:
         target_dt = 1.15 * self._ema_sec_per_kf * pressure_mult
         self.min_dt = float(max(self.base_min_dt, target_dt))
         ratio = self.min_dt / max(self.base_min_dt, 1e-3)
-        self.min_parallax_frac = float(self.base_parallax_frac * np.clip(np.sqrt(ratio), 1.0, 2.0))
+        self.min_parallax_frac = float(self.base_parallax_frac * np.clip(np.sqrt(ratio), 1.0, 1.5))
 
     def _to_small_gray(self, rgb_u8: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY) if rgb_u8.ndim == 3 else rgb_u8

@@ -273,7 +273,7 @@ def _start_http_server(state: LiveSlamState, host: str, port: int) -> _QuietThre
 def _refresh_map_snapshot(state: LiveSlamState, slam: InterlacedLoopMapSLAM, status_text: str) -> None:
     """Publish updated Z-up trajectory, frustums, timeline, and binary point cloud to HTTP state."""
     c2w, _ = slam.get_trajectory("global")
-    pts, cols = slam.get_pointcloud(max_pts=state.max_points, run_sor=False)
+    pts, cols = slam.get_pointcloud(max_pts=state.max_points, run_sor=True)
     pts_zup = (pts @ _R_ZUP_CV.T).astype(np.float32) if len(pts) else np.empty((0, 3), dtype=np.float32)
     blob = _pack_points_binary(pts_zup, cols)
 
@@ -824,7 +824,7 @@ scene.add(grid);
 const mapGroup = new THREE.Group();
 scene.add(mapGroup);
 
-let pointSize = 0.038;
+let pointSizeScale = 1.0;
 let pointsObj = null;
 let trajObj = null;
 let startMarker = null;
@@ -990,7 +990,8 @@ async function fetchAndUpdatePoints() {
     grid.position.set(lastSceneCenter.x, lastSceneCenter.y, lastSceneCenter.z - lastSceneRadius * 0.45);
   }
 
-  const mat = new THREE.PointsMaterial({ size: pointSize, vertexColors: true, sizeAttenuation: true });
+  const effPtSize = Math.max(0.008, Math.min(0.18, lastSceneRadius * 0.0065 * pointSizeScale));
+  const mat = new THREE.PointsMaterial({ size: effPtSize, vertexColors: true, sizeAttenuation: true });
   pointsObj = new THREE.Points(geo, mat);
   mapGroup.add(pointsObj);
 
@@ -1165,12 +1166,12 @@ document.getElementById('btn-cams').addEventListener('click', (e) => {
   e.target.classList.toggle('active', camsGroup.visible);
 });
 document.getElementById('btn-pt-minus').addEventListener('click', () => {
-  pointSize = Math.max(0.01, pointSize * 0.78);
-  if (pointsObj) pointsObj.material.size = pointSize;
+  pointSizeScale = Math.max(0.3, pointSizeScale * 0.78);
+  if (pointsObj) pointsObj.material.size = Math.max(0.006, Math.min(0.25, lastSceneRadius * 0.0065 * pointSizeScale));
 });
 document.getElementById('btn-pt-plus').addEventListener('click', () => {
-  pointSize = Math.min(0.25, pointSize * 1.28);
-  if (pointsObj) pointsObj.material.size = pointSize;
+  pointSizeScale = Math.min(4.0, pointSizeScale * 1.28);
+  if (pointsObj) pointsObj.material.size = Math.max(0.006, Math.min(0.25, lastSceneRadius * 0.0065 * pointSizeScale));
 });
 document.getElementById('btn-solve').addEventListener('click', async () => {
   await fetch('/api/solve', { method: 'POST' });
