@@ -89,12 +89,17 @@ def test_frame_filtering_and_imu_gate():
 
 
 def test_keyframe_selector_skips_static_and_accepts_motion():
-    # Build a crisp high-contrast checkerboard canvas and shift it horizontally
-    canvas = np.zeros((240, 480, 3), dtype=np.uint8)
-    for y in range(0, 240, 20):
-        for x in range(0, 480, 20):
-            if ((x // 20) + (y // 20)) % 2 == 0:
-                canvas[y : y + 20, x : x + 20] = 220
+    # Build a crisp non-periodic textured canvas and shift it horizontally
+    rng = np.random.default_rng(7)
+    canvas = np.full((240, 480, 3), 30, dtype=np.uint8)
+    for _ in range(180):
+        cx, cy = int(rng.integers(10, 470)), int(rng.integers(10, 230))
+        r = int(rng.integers(6, 22))
+        col = tuple(int(c) for c in rng.integers(80, 245, size=3))
+        if rng.random() < 0.5:
+            cv2.circle(canvas, (cx, cy), r, col, -1)
+        else:
+            cv2.rectangle(canvas, (cx - r, cy - r), (cx + r, cy + r), col, -1)
     canvas = cv2.GaussianBlur(canvas, (3, 3), 0.8)
 
     sel = KeyframeSelector(min_parallax_frac=0.04, min_dt=0.1)

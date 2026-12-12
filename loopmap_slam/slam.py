@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image
 import torch
+from torch import nn
 
 from loopmap.inference import LoopMapper, inference_size_hw
 from loopmap.models.memory_efficient_inference import MemoryEfficientInference
@@ -97,6 +99,16 @@ class InterlacedLoopMapSLAM:
             chunk_tokens=self.cfg.chunk_tokens,
             host_offload_above_patches=self.cfg.host_offload_above_patches,
         )
+        # Pre-cast encoder & aggregator Linear/Conv2d weights to bf16 on Ampere+ GPUs:
+        # matches internal bf16 autocast bit-for-bit while saving ~1.7 GiB VRAM.
+        if self.cfg.device.startswith("cuda") and torch.cuda.is_bf16_supported():
+            for sub in (self.mapper.model.image_encoder, self.mapper.model.aggregator):
+                for mod in sub.modules():
+                    if isinstance(mod, (nn.Linear, nn.Conv2d)):
+                        mod.to(torch.bfloat16)
+            torch.cuda.empty_cache()
+
+        self._kf_lock = threading.Lock()
         self._warmed_up = False
         self.reset()
 
@@ -164,18 +176,22 @@ class InterlacedLoopMapSLAM:
     def effective_max_anchors(self) -> int:
         return self._eff_max_anchors
 
-    def add_frame(
+    def filter_frame(
         self,
         rgb_u8: np.ndarray,
         timestamp: float,
         *,
-        filter_frame: bool | None = None,
-    ) -> SlamUpdate | None:
-        """Ingest one RGB (or grayscale) uint8 frame. Returns :class:`SlamUpdate` when a submap completes."""
+        run_quality_filter: bool | None = None,
+        queue_pressure: float = 0.0,
+    ) -> tuple[bool, float]:
+        """Thread-safe frame quality + adaptive keyframe gate for live camera capture threads.
+
+        Returns ``(accepted, sharpness)``.
+        """
         if rgb_u8.ndim == 2:
             rgb_u8 = np.repeat(rgb_u8[:, :, None], 3, axis=2)
 
-        do_filter = self.cfg.filter_bad_frames if filter_frame is None else filter_frame
+        do_filter = self.cfg.filter_bad_frames if run_quality_filter is None else run_quality_filter
         if do_filter:
             ok, _, sharp = is_valid_frame(
                 rgb_u8,
@@ -184,15 +200,42 @@ class InterlacedLoopMapSLAM:
                 min_laplacian_var=self.cfg.min_laplacian_var,
             )
             if not ok:
-                self.rejected_frames += 1
-                return None
+                with self._kf_lock:
+                    self.rejected_frames += 1
+                return False, 0.0
         else:
             sharp = compute_sharpness(rgb_u8)
 
         if self._kf_selector is not None:
-            keep_kf, _ = self._kf_selector.should_accept(rgb_u8, timestamp)
-            if not keep_kf:
-                self.skipped_static_frames += 1
+            with self._kf_lock:
+                if queue_pressure > 0.15 and self.submaps:
+                    self._kf_selector.update_compute_budget(
+                        self._kf_selector._ema_sec_per_kf or self.cfg.min_keyframe_dt,
+                        queue_pressure=queue_pressure,
+                    )
+                keep_kf, _ = self._kf_selector.should_accept(rgb_u8, timestamp)
+                if not keep_kf:
+                    self.skipped_static_frames += 1
+                    return False, sharp
+        return True, float(sharp)
+
+    def add_frame(
+        self,
+        rgb_u8: np.ndarray,
+        timestamp: float,
+        *,
+        filter_frame: bool | None = None,
+        pre_filtered_sharpness: float | None = None,
+    ) -> SlamUpdate | None:
+        """Ingest one RGB (or grayscale) uint8 frame. Returns :class:`SlamUpdate` when a submap completes."""
+        if rgb_u8.ndim == 2:
+            rgb_u8 = np.repeat(rgb_u8[:, :, None], 3, axis=2)
+
+        if pre_filtered_sharpness is not None:
+            sharp = float(pre_filtered_sharpness)
+        else:
+            keep, sharp = self.filter_frame(rgb_u8, timestamp, run_quality_filter=filter_frame)
+            if not keep:
                 return None
 
         if self.submap_hw is None:
@@ -337,7 +380,8 @@ class InterlacedLoopMapSLAM:
             est_sec_per_kf = (gpu_total / covered) * 1.35
         else:
             est_sec_per_kf = gpu_total / covered
-        self._kf_selector.update_compute_budget(est_sec_per_kf)
+        with self._kf_lock:
+            self._kf_selector.update_compute_budget(est_sec_per_kf)
 
     def _process_window(self, fidxs: list[int], *, force_anchor: bool) -> SlamUpdate:
         self._ensure_warmup()

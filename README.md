@@ -29,13 +29,14 @@ pip install -e .
 
 ## CLI Usage
 
-Auto-detects TUM RGB-D, EuRoC MAV, KITTI, `frames.csv`, image folders, or video files and writes `trajectory_tum.txt`, `trajectory_kitti.txt`, `keyframes_K_stop.npz`, and `loopmap_metric_clean.ply`:
+Auto-detects TUM RGB-D, EuRoC MAV, KITTI, `frames.csv`, image folders, video files, or live V4L2 cameras (`/dev/video0`) and writes `trajectory_tum.txt`, `trajectory_kitti.txt`, `keyframes_K_stop.npz`, and `loopmap_metric_clean.ply`:
 
 ```bash
 loopmap-slam /path/to/dataset_or_video -o ./out --auto-keyframe
+loopmap-slam /dev/video0 -o ./live_out --indoor
 ```
 
-Useful flags: `--indoor`, `--drone`, `--fps 3.0`, `--ref-gt groundtruth.txt`, `--checkpoint /path/to/model.safetensors`.
+Useful flags: `--indoor`, `--drone`, `--fps 3.0`, `--duration 60`, `--ref-gt groundtruth.txt`, `--checkpoint /path/to/model.safetensors`.
 
 ## ROS 2 Jazzy
 

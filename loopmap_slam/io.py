@@ -5,7 +5,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from pathlib import Path
-from typing import Iterator
+import queue
+import threading
+import time
+from typing import Callable, Iterator
 
 import cv2
 import numpy as np
@@ -38,8 +41,19 @@ def write_kitti_trajectory(path: str | Path, c2w: np.ndarray) -> None:
             f.write(" ".join(f"{v:.6e}" for v in vals) + "\n")
 
 
+def is_camera_source(src: str | Path) -> bool:
+    """Return True if ``src`` refers to a live camera device (e.g. ``/dev/video0`` or ``0``)."""
+    s = str(src).strip()
+    if s.isdigit():
+        return True
+    p = Path(s)
+    return s.startswith("/dev/video") or (p.exists() and p.is_char_device())
+
+
 def detect_input_format(src: Path) -> str:
     """Auto-detect dataset format from path."""
+    if is_camera_source(src):
+        return "camera"
     if src.is_file():
         return "video"
     if (src / "rgb.txt").is_file():
@@ -188,6 +202,114 @@ def iter_input_frames(
             yield cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), idx / vid_fps
         idx += 1
     cap.release()
+
+
+def iter_live_camera_frames(
+    source: str | Path,
+    *,
+    width: int = 1280,
+    height: int = 720,
+    cam_fps: float = 30.0,
+    max_fps: float = 0.0,
+    duration_s: float = 0.0,
+    filter_fn: Callable[[np.ndarray, float, float], tuple[bool, float]] | None = None,
+    stop_event: threading.Event | None = None,
+    queue_size: int = 96,
+) -> Iterator[tuple[np.ndarray, float, float | None, int]]:
+    """Stream frames from a live V4L2/OpenCV camera on a dedicated background capture thread.
+
+    Runs optional ``filter_fn(rgb_u8, ts, queue_pressure) -> (keep, sharpness)`` inside the
+    capture thread so 30 Hz camera capture & optical-flow keyframing never stall during GPU
+    submap or anchor solves.
+
+    Yields ``(rgb_u8, timestamp_s, pre_filtered_sharpness_or_None, total_raw_frames_seen)``.
+    """
+    src_s = str(source).strip()
+    dev: int | str = int(src_s) if src_s.isdigit() else src_s
+    cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(dev)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open live camera source: {source}")
+
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+    cap.set(cv2.CAP_PROP_FPS, float(cam_fps))
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+
+    # Flush a few initial frames so auto-exposure & white-balance settle
+    for _ in range(8):
+        cap.read()
+
+    q: queue.Queue[tuple[np.ndarray, float, float | None, int] | None] = queue.Queue(maxsize=queue_size)
+    internal_stop = stop_event or threading.Event()
+    min_dt = (1.0 / max_fps - 1e-4) if max_fps > 0.0 else 0.0
+    t_start = time.monotonic()
+    raw_seen = 0
+
+    def _capture_loop() -> None:
+        nonlocal raw_seen
+        last_push = -1e18
+        try:
+            while not internal_stop.is_set():
+                if duration_s > 0.0 and (time.monotonic() - t_start) >= duration_s:
+                    break
+                ok, bgr = cap.read()
+                if not ok or bgr is None:
+                    time.sleep(0.005)
+                    continue
+                ts = time.time()
+                raw_seen += 1
+                if min_dt > 0.0 and (ts - last_push) < min_dt:
+                    continue
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                sharp: float | None = None
+                if filter_fn is not None:
+                    q_press = q.qsize() / max(1, queue_size)
+                    keep, sharp = filter_fn(rgb, ts, q_press)
+                    if not keep:
+                        continue
+                last_push = ts
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                try:
+                    q.put_nowait((rgb, ts, sharp, raw_seen))
+                except queue.Full:
+                    pass
+        finally:
+            cap.release()
+            while True:
+                try:
+                    q.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+
+    th = threading.Thread(target=_capture_loop, name="loopmap-cam-capture", daemon=True)
+    th.start()
+    try:
+        while True:
+            try:
+                item = q.get(timeout=0.2)
+            except queue.Empty:
+                if not th.is_alive():
+                    break
+                continue
+            if item is None:
+                break
+            yield item
+    except KeyboardInterrupt:
+        internal_stop.set()
+    finally:
+        internal_stop.set()
+        th.join(timeout=3.0)
 
 
 def load_reference_poses(

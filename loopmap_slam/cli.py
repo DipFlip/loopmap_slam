@@ -15,6 +15,7 @@ from loopmap_slam.io import (
     detect_input_format,
     evaluate_trajectory,
     iter_input_frames,
+    iter_live_camera_frames,
     load_reference_poses,
     write_kitti_trajectory,
     write_tum_trajectory,
@@ -76,14 +77,15 @@ def _save_plot(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Run streaming interlaced LoopMap-SLAM on TUM, EuRoC, KITTI, images, or video.")
-    ap.add_argument("input", help="Dataset directory (TUM/EuRoC/KITTI/frames.csv/images) or video file")
+    ap = argparse.ArgumentParser(description="Run streaming interlaced LoopMap-SLAM on datasets, video, or a live camera.")
+    ap.add_argument("input", help="Dataset directory (TUM/EuRoC/KITTI/frames.csv/images), video file, or camera (/dev/video0 or 0)")
     ap.add_argument("-o", "--out", required=True, help="Output directory")
-    ap.add_argument("--format", default="auto", choices=["auto", "tum", "euroc", "kitti", "frames_csv", "images", "video"])
+    ap.add_argument("--format", default="auto", choices=["auto", "tum", "euroc", "kitti", "frames_csv", "images", "video", "camera"])
     ap.add_argument("--checkpoint", default="facebook/loopmap", help="Local .safetensors path or HF repo ID")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--title", default=None)
     ap.add_argument("--fps", type=float, default=0.0, help="Optional max ingest FPS (0 = all frames, pair with --auto-keyframe)")
+    ap.add_argument("--duration", type=float, default=0.0, help="Live camera capture duration in seconds (0 = until Ctrl-C)")
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--auto-keyframe", action="store_true", help="Enable adaptive GPU-paced optical-flow keyframe selector")
     ap.add_argument("--long-side", type=int, default=512)
@@ -118,6 +120,7 @@ def main() -> None:
         elif fmt == "euroc" and (src / "mav0" / "state_groundtruth_estimate0" / "data.csv").is_file():
             ref_gt_path = src / "mav0" / "state_groundtruth_estimate0" / "data.csv"
 
+    auto_kf = args.auto_keyframe or (fmt == "camera" and args.fps <= 0.0)
     cfg = SlamConfig(
         checkpoint=args.checkpoint,
         device=args.device,
@@ -132,7 +135,7 @@ def main() -> None:
         anchor_every=args.anchor_every,
         enable_loop_bridges=not args.no_loop_bridges,
         filter_bad_frames=not args.no_filter,
-        auto_keyframe=args.auto_keyframe,
+        auto_keyframe=auto_kf,
         voxel_size_m=0.22 if args.drone else (0.04 if args.indoor else 0.06),
         filter_sky=not args.indoor,
         max_depth_scale=95.0 if args.drone else (15.0 if args.indoor else 26.0),
@@ -142,10 +145,38 @@ def main() -> None:
 
     t_start = time.time()
     n_seen = 0
-    for rgb, ts in iter_input_frames(src, fmt=fmt, fps=args.fps, stride=args.stride):
-        n_seen += 1
-        slam.add_frame(rgb, ts)
-    slam.finish()
+    if fmt == "camera":
+        print(
+            f"[live] Capturing from {args.input} (auto_keyframe={auto_kf}, "
+            f"duration={'Ctrl-C' if args.duration <= 0 else f'{args.duration:.0f}s'})...",
+            flush=True,
+        )
+        try:
+            for rgb, ts, sharp, raw_seen in iter_live_camera_frames(
+                args.input,
+                max_fps=args.fps,
+                duration_s=args.duration,
+                filter_fn=lambda im, t, qp: slam.filter_frame(im, t, queue_pressure=qp),
+            ):
+                n_seen = raw_seen
+                upd = slam.add_frame(rgb, ts, pre_filtered_sharpness=sharp)
+                if upd is not None:
+                    p = upd.latest_c2w[:3, 3]
+                    tag = " +ANCHOR" if upd.anchor_updated else ""
+                    print(
+                        f"[live] submap {upd.submap_idx:02d}{tag} | kf={upd.num_frames} (raw={raw_seen}, skip={slam.skipped_static_frames}) "
+                        f"| pos=({p[0]:+.2f}, {p[1]:+.2f}, {p[2]:+.2f}) | elapsed={time.time() - t_start:.1f}s",
+                        flush=True,
+                    )
+        except KeyboardInterrupt:
+            print("\n[live] Interrupted — flushing final map...", flush=True)
+        n_seen = max(n_seen, slam.num_frames + slam.rejected_frames + slam.skipped_static_frames)
+        slam.finish()
+    else:
+        for rgb, ts in iter_input_frames(src, fmt=fmt, fps=args.fps, stride=args.stride):
+            n_seen += 1
+            slam.add_frame(rgb, ts)
+        slam.finish()
     wall_s = time.time() - t_start
 
     if slam.num_frames == 0:
