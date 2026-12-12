@@ -20,7 +20,8 @@ import torch
 
 from loopmap_slam.config import SlamConfig
 from loopmap_slam.io import write_kitti_trajectory, write_tum_trajectory
-from loopmap_slam.slam import InterlacedLoopMapSLAM
+from loopmap_slam.sim3 import rot_angle_deg
+from loopmap_slam.slam import InterlacedLoopMapSLAM, _scale_intrinsics
 
 # Right-handed rotation from OpenCV camera-0 world (+X right, +Y down, +Z forward)
 # to standard robotics Z-up display (+X forward, +Y left, +Z up).
@@ -64,6 +65,232 @@ def _c2w_to_zup(c2w: np.ndarray) -> np.ndarray:
     return out
 
 
+class LivePnPTracker:
+    """Fast (~1.5 ms) CPU Lucas-Kanade + PnP live camera tracker anchored to the latest LoopMap submap.
+
+    Streams smooth ~10-15 Hz camera poses and a live trajectory tail between GPU LoopMap solves,
+    then re-anchors cleanly whenever a new submap or global anchor completes.
+    """
+
+    def __init__(self, *, track_width: int = 320):
+        self.track_width = int(track_width)
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._ready = False
+            self._K: np.ndarray | None = None
+            self._hw: tuple[int, int] = (180, self.track_width)
+            self._prev_gray: np.ndarray | None = None
+            self._prev_pts2d: np.ndarray | None = None
+            self._prev_pts3d: np.ndarray | None = None
+            self._ref_pos_cv = np.zeros(3, dtype=np.float64)
+            self._last_c2w_cv = np.eye(4, dtype=np.float64)
+            self._med_depth = 1.5
+            self._trail_zup: list[list[float]] = []
+            self._last_inliers = 0
+
+    def anchor_to_latest_submap(self, slam: InterlacedLoopMapSLAM) -> None:
+        """Extract 3D-2D anchor features from the newest solved LoopMap keyframe & depth map."""
+        if not slam.submaps or not slam.global_poses:
+            self.reset()
+            return
+        sm = slam.submaps[-1]
+        s_m, R_m, t_m = slam.global_poses[-1]
+        loc_i = len(sm.frame_indices) - 1
+        glob_i = sm.frame_indices[loc_i]
+        if glob_i >= len(slam.anchor_u8):
+            return
+
+        H_s, W_s = sm.depth.shape[1], sm.depth.shape[2]
+        W_t = self.track_width
+        H_t = max(64, int(round(H_s * (W_t / float(W_s)))))
+        K_t = _scale_intrinsics(sm.intrinsics[loc_i : loc_i + 1], (H_s, W_s), (H_t, W_t))[0].astype(np.float64)
+
+        rgb_ref = slam.anchor_u8[glob_i]
+        gray_ref = cv2.cvtColor(rgb_ref, cv2.COLOR_RGB2GRAY) if rgb_ref.ndim == 3 else rgb_ref
+        if gray_ref.shape != (H_t, W_t):
+            gray_ref = cv2.resize(gray_ref, (W_t, H_t), interpolation=cv2.INTER_AREA)
+
+        corners = cv2.goodFeaturesToTrack(gray_ref, maxCorners=260, qualityLevel=0.012, minDistance=7, blockSize=5)
+        if corners is None or len(corners) < 12:
+            return
+
+        pts2d = corners.reshape(-1, 2).astype(np.float32)
+        sx = W_t / float(W_s)
+        sy = H_t / float(H_s)
+        us = np.clip(np.round(pts2d[:, 0] / sx).astype(np.int32), 0, W_s - 1)
+        vs = np.clip(np.round(pts2d[:, 1] / sy).astype(np.int32), 0, H_s - 1)
+
+        dep_map = sm.depth[loc_i].astype(np.float32)
+        val_mask = sm.valid_mask[loc_i]
+        ok = val_mask[vs, us] & np.isfinite(dep_map[vs, us]) & (dep_map[vs, us] > 1e-3)
+        if int(ok.sum()) < 12:
+            return
+
+        pts2d = pts2d[ok]
+        us, vs = us[ok], vs[ok]
+        p_loc = sm.backproject_pixels(loc_i, vs, us)
+        pts3d = (s_m * (p_loc @ R_m.T) + t_m[None, :]).astype(np.float64)
+
+        c2w_cv = np.eye(4, dtype=np.float64)
+        c2w_cv[:3, :3] = R_m @ sm.c2w[loc_i, :3, :3].astype(np.float64)
+        c2w_cv[:3, 3] = s_m * (R_m @ sm.c2w[loc_i, :3, 3].astype(np.float64)) + t_m
+        c2w_zup = _c2w_to_zup(c2w_cv[None])[0]
+
+        valid_d = dep_map[val_mask]
+        med_d = float(np.median(valid_d) * s_m) if valid_d.size else 1.5
+        med_d = max(med_d, 0.25)
+
+        with self._lock:
+            self._K = K_t
+            self._hw = (H_t, W_t)
+            self._prev_gray = gray_ref
+            self._prev_pts2d = pts2d.reshape(-1, 1, 2)
+            self._prev_pts3d = pts3d
+            self._ref_pos_cv = c2w_cv[:3, 3].copy()
+            self._last_c2w_cv = c2w_cv.copy()
+            self._med_depth = med_d
+            self._trail_zup = [np.round(c2w_zup[:3, 3], 4).tolist()]
+            self._last_inliers = int(len(pts2d))
+            self._ready = True
+
+    def track_frame(self, rgb_u8: np.ndarray) -> tuple[list[float] | None, list[list[float]], int]:
+        """Track one live RGB frame via FB Lucas-Kanade + PnP. Returns ``(c2w_zup_16, trail_zup, inliers)``."""
+        with self._lock:
+            if not self._ready or self._prev_gray is None or self._prev_pts2d is None or self._prev_pts3d is None or self._K is None:
+                return None, [], 0
+            prev_gray = self._prev_gray
+            prev_p2 = self._prev_pts2d
+            prev_p3 = self._prev_pts3d
+            K = self._K
+            H_t, W_t = self._hw
+            last_c2w = self._last_c2w_cv.copy()
+            ref_pos = self._ref_pos_cv.copy()
+            med_d = self._med_depth
+
+        if len(prev_p2) < 12:
+            with self._lock:
+                return None, list(self._trail_zup), 0
+
+        gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY) if rgb_u8.ndim == 3 else rgb_u8
+        if gray.shape != (H_t, W_t):
+            gray = cv2.resize(gray, (W_t, H_t), interpolation=cv2.INTER_AREA)
+
+        p_fwd, st_f, _ = cv2.calcOpticalFlowPyrLK(prev_gray, gray, prev_p2, None, winSize=(15, 15), maxLevel=3)
+        if p_fwd is None or st_f is None:
+            with self._lock:
+                return None, list(self._trail_zup), 0
+        p_bwd, st_b, _ = cv2.calcOpticalFlowPyrLK(gray, prev_gray, p_fwd, None, winSize=(15, 15), maxLevel=3)
+        if p_bwd is None or st_b is None:
+            with self._lock:
+                return None, list(self._trail_zup), 0
+
+        fb_err = np.linalg.norm(p_bwd.reshape(-1, 2) - prev_p2.reshape(-1, 2), axis=1)
+        in_bounds = (
+            (p_fwd[:, 0, 0] >= 2)
+            & (p_fwd[:, 0, 0] < W_t - 2)
+            & (p_fwd[:, 0, 1] >= 2)
+            & (p_fwd[:, 0, 1] < H_t - 2)
+        )
+        good = (st_f.ravel() == 1) & (st_b.ravel() == 1) & (fb_err < 1.5) & in_bounds
+        if int(good.sum()) < 12:
+            with self._lock:
+                self._last_inliers = int(good.sum())
+                return None, list(self._trail_zup), self._last_inliers
+
+        cur_p2 = p_fwd[good].reshape(-1, 2).astype(np.float64)
+        cur_p3 = prev_p3[good].astype(np.float64)
+
+        # Warm-start from previous live pose for fast, flip-free PnP
+        R_cw_init = last_c2w[:3, :3].T
+        t_cw_init = (-R_cw_init @ last_c2w[:3, 3]).reshape(3, 1)
+        rvec_init, _ = cv2.Rodrigues(R_cw_init)
+
+        ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+            cur_p3,
+            cur_p2,
+            K,
+            None,
+            rvec=rvec_init.copy(),
+            tvec=t_cw_init.copy(),
+            useExtrinsicGuess=True,
+            iterationsCount=60,
+            reprojectionError=3.5,
+            confidence=0.99,
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if not ok or inliers is None or len(inliers) < 10:
+            ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+                cur_p3,
+                cur_p2,
+                K,
+                None,
+                iterationsCount=80,
+                reprojectionError=3.5,
+                confidence=0.99,
+                flags=cv2.SOLVEPNP_EPNP,
+            )
+        if not ok or inliers is None or len(inliers) < 10:
+            with self._lock:
+                self._last_inliers = 0 if inliers is None else int(len(inliers))
+                return None, list(self._trail_zup), self._last_inliers
+
+        inl_idx = inliers.ravel()
+        try:
+            rvec, tvec = cv2.solvePnPRefineLM(cur_p3[inl_idx], cur_p2[inl_idx], K, None, rvec, tvec)
+        except cv2.error:
+            pass
+
+        R_cw, _ = cv2.Rodrigues(rvec)
+        R_wc = R_cw.T
+        t_wc = (-R_wc @ tvec.reshape(3)).astype(np.float64)
+
+        # Physical plausibility guard against sudden occlusions or wild jumps
+        step_rot = rot_angle_deg(last_c2w[:3, :3], R_wc)
+        step_tr = float(np.linalg.norm(t_wc - last_c2w[:3, 3]))
+        dist_ref = float(np.linalg.norm(t_wc - ref_pos))
+        if (
+            not np.isfinite(t_wc).all()
+            or step_rot > 32.0
+            or step_tr > 0.45 * med_d
+            or dist_ref > 3.0 * med_d
+        ):
+            with self._lock:
+                return None, list(self._trail_zup), int(len(inl_idx))
+
+        # Keep all FB-tracked points with reasonable reprojection error (< 6 px) for smooth longevity
+        proj, _ = cv2.projectPoints(cur_p3, rvec, tvec, K, None)
+        reproj_err = np.linalg.norm(proj.reshape(-1, 2) - cur_p2, axis=1)
+        keep_pts = reproj_err < 6.0
+        if int(keep_pts.sum()) < 10:
+            keep_pts = np.zeros(len(cur_p2), dtype=bool)
+            keep_pts[inl_idx] = True
+
+        c2w_cv = np.eye(4, dtype=np.float64)
+        c2w_cv[:3, :3] = R_wc
+        c2w_cv[:3, 3] = t_wc
+        c2w_zup = _c2w_to_zup(c2w_cv[None])[0]
+        pos_zup = np.round(c2w_zup[:3, 3], 4).tolist()
+        c2w_flat = np.round(c2w_zup.reshape(-1), 5).tolist()
+
+        with self._lock:
+            # Verify we weren't re-anchored by the SLAM thread while tracking this frame
+            if not self._ready or not np.allclose(self._ref_pos_cv, ref_pos):
+                return None, list(self._trail_zup), self._last_inliers
+            self._prev_gray = gray
+            self._prev_pts2d = cur_p2[keep_pts].reshape(-1, 1, 2).astype(np.float32)
+            self._prev_pts3d = cur_p3[keep_pts]
+            self._last_c2w_cv = c2w_cv
+            self._last_inliers = int(len(inl_idx))
+            if not self._trail_zup or float(np.linalg.norm(np.asarray(pos_zup) - np.asarray(self._trail_zup[-1]))) >= max(0.015, 0.012 * med_d):
+                self._trail_zup.append(pos_zup)
+                if len(self._trail_zup) > 80:
+                    self._trail_zup = self._trail_zup[-80:]
+            return c2w_flat, list(self._trail_zup), self._last_inliers
+
+
 class LiveSlamState:
     """Thread-safe shared snapshot read by HTTP handlers without ever blocking on GPU inference."""
 
@@ -100,6 +327,9 @@ class LiveSlamState:
         self.map_version = 0
         self.traj_xyz: list[list[float]] = []
         self.latest_c2w: list[float] | None = None
+        self.live_c2w: list[float] | None = None
+        self.live_trail: list[list[float]] = []
+        self.pnp_inliers: int = 0
         self.cam_c2w: list[list[float]] = []
         self.submap_ranges: list[list[int]] = []
         self.anchor_fidxs: list[int] = []
@@ -127,6 +357,9 @@ class LiveSlamState:
         self.sec_per_kf = 0.0
         self.traj_xyz = []
         self.latest_c2w = None
+        self.live_c2w = None
+        self.live_trail = []
+        self.pnp_inliers = 0
         self.cam_c2w = []
         self.submap_ranges = []
         self.anchor_fidxs = []
@@ -136,7 +369,8 @@ class LiveSlamState:
         self.status = "Map reset — walk to build map"
         self.solving = "idle"
 
-    def to_json_dict(self) -> dict[str, Any]:
+    def to_fast_state_dict(self) -> dict[str, Any]:
+        """Compact (~500 B) payload polled at ~8 Hz for instant live frustum & trail updates."""
         with self.lock:
             return {
                 "map_version": self.map_version,
@@ -165,6 +399,18 @@ class LiveSlamState:
                 "recording": self.recording,
                 "rec_frames": self.rec_frames,
                 "rec_path": self.rec_path,
+                "live_c2w": self.live_c2w or self.latest_c2w,
+                "live_trail": self.live_trail,
+                "pnp_inliers": self.pnp_inliers,
+                "submap_ranges": self.submap_ranges,
+                "anchor_fidxs": self.anchor_fidxs,
+            }
+
+    def to_map_meta_dict(self) -> dict[str, Any]:
+        """Heavier trajectory & camera frustum metadata fetched only when ``map_version`` changes."""
+        with self.lock:
+            return {
+                "map_version": self.map_version,
                 "traj": self.traj_xyz,
                 "latest_c2w": self.latest_c2w,
                 "cam_c2w": self.cam_c2w,
@@ -219,7 +465,11 @@ def _start_http_server(state: LiveSlamState, host: str, port: int) -> _QuietThre
                 self._send_bytes(html_bytes, "text/html; charset=utf-8")
                 return
             if path == "/api/state":
-                payload = json.dumps(state.to_json_dict()).encode("utf-8")
+                payload = json.dumps(state.to_fast_state_dict()).encode("utf-8")
+                self._send_bytes(payload, "application/json")
+                return
+            if path == "/api/map":
+                payload = json.dumps(state.to_map_meta_dict()).encode("utf-8")
                 self._send_bytes(payload, "application/json")
                 return
             if path == "/api/points":
@@ -281,7 +531,12 @@ def _start_http_server(state: LiveSlamState, host: str, port: int) -> _QuietThre
     return srv
 
 
-def _refresh_map_snapshot(state: LiveSlamState, slam: InterlacedLoopMapSLAM, status_text: str) -> None:
+def _refresh_map_snapshot(
+    state: LiveSlamState,
+    slam: InterlacedLoopMapSLAM,
+    status_text: str,
+    pnp_tracker: LivePnPTracker | None = None,
+) -> None:
     """Publish updated Z-up trajectory, frustums, timeline, and binary point cloud to HTTP state."""
     c2w, _ = slam.get_trajectory("global")
     pts, cols = slam.get_pointcloud(max_pts=state.max_points, run_sor=True)
@@ -298,6 +553,9 @@ def _refresh_map_snapshot(state: LiveSlamState, slam: InterlacedLoopMapSLAM, sta
         traj_xyz = []
         latest_c2w = None
         cam_c2w = []
+
+    if pnp_tracker is not None:
+        pnp_tracker.anchor_to_latest_submap(slam)
 
     ranges = [[int(sm.frame_indices[0]), int(sm.frame_indices[-1])] for sm in slam.submaps]
     anc_fidxs = [int(i) for i in slam.last_anchor_fidxs]
@@ -323,6 +581,8 @@ def _refresh_map_snapshot(state: LiveSlamState, slam: InterlacedLoopMapSLAM, sta
             state.parallax_thresh = float(slam._kf_selector.min_parallax_frac)
         state.traj_xyz = traj_xyz
         state.latest_c2w = latest_c2w
+        state.live_c2w = latest_c2w
+        state.live_trail = [traj_xyz[-1]] if traj_xyz else []
         state.cam_c2w = cam_c2w
         state.submap_ranges = ranges
         state.anchor_fidxs = anc_fidxs
@@ -428,10 +688,14 @@ def run_live_camera_ui(
         cap.read()
 
     kf_queue: queue.Queue[tuple[np.ndarray, float, float]] = queue.Queue(maxsize=96)
+    pnp_tracker = LivePnPTracker(track_width=320)
     min_dt_cap = (1.0 / max_fps - 1e-4) if max_fps > 0.0 else 0.0
+    init_min_kf = min(cfg.window, max(8, cfg.overlap))
+    rolling_min_new = max(4, (cfg.window - cfg.overlap) // 2)
 
     def _capture_loop() -> None:
         last_preview = 0.0
+        last_pnp = 0.0
         last_push = -1e18
         rec_writer: cv2.VideoWriter | None = None
         rec_ts_file = None
@@ -519,10 +783,21 @@ def run_live_camera_ui(
             if paused or state.reset_event.is_set():
                 continue
 
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+            # Fast (~1.5 ms) ~14 Hz CPU PnP live pose tracking between LoopMap GPU solves
+            if (now - last_pnp) >= 0.07:
+                last_pnp = now
+                live_c2w, live_trail, n_inl = pnp_tracker.track_frame(rgb)
+                with state.lock:
+                    state.pnp_inliers = int(n_inl)
+                    if live_c2w is not None:
+                        state.live_c2w = live_c2w
+                        state.live_trail = live_trail
+
             if min_dt_cap > 0.0 and (now - last_push) < min_dt_cap:
                 continue
 
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             q_press = kf_queue.qsize() / max(1, kf_queue.maxsize)
             keep, sharp = slam.filter_frame(rgb, now, queue_pressure=q_press)
 
@@ -552,10 +827,14 @@ def run_live_camera_ui(
         cap.release()
 
     with state.lock:
-        state.status = f"Capturing — walk to init (0/{cfg.window} kf)"
+        state.status = f"Capturing — walk to init (0/{init_min_kf} kf)"
     cap_thread = threading.Thread(target=_capture_loop, name="loopmap-live-cap", daemon=True)
     cap_thread.start()
-    print(f"[live-ui] Camera {source} active (auto_keyframe={cfg.auto_keyframe}, W={cfg.window}, O={cfg.overlap}). Press Ctrl-C to stop.", flush=True)
+    print(
+        f"[live-ui] Camera {source} active (auto_keyframe={cfg.auto_keyframe}, W={cfg.window}, O={cfg.overlap}, "
+        f"init_kf={init_min_kf}, rolling_new={rolling_min_new}, PnP=14Hz). Press Ctrl-C to stop.",
+        flush=True,
+    )
 
     save_counter = 0
     try:
@@ -568,6 +847,7 @@ def run_live_camera_ui(
                         kf_queue.get_nowait()
                     except queue.Empty:
                         break
+                pnp_tracker.reset()
                 slam.reset()
                 if cfg.device.startswith("cuda") and torch.cuda.is_available():
                     torch.cuda.empty_cache()
@@ -590,6 +870,7 @@ def run_live_camera_ui(
                             state,
                             slam,
                             f"Live · {len(slam.submaps)} submap(s), {slam.num_frames} kf",
+                            pnp_tracker=pnp_tracker,
                         )
                         print(f"[live-ui] Manual solve complete -> submap {upd.submap_idx} ({slam.num_frames} kf)", flush=True)
                     else:
@@ -609,7 +890,7 @@ def run_live_camera_ui(
                         state.solving = "saving"
                         state.status = "Flushing final submap & exporting PLY..."
                     slam.finish()
-                    _refresh_map_snapshot(state, slam, "Exporting files...")
+                    _refresh_map_snapshot(state, slam, "Exporting files...", pnp_tracker=pnp_tracker)
                     save_dir, n_ply = _save_walk_outputs(slam, out_dir, save_counter, indoor=indoor, no_ply=no_ply)
                     save_counter += 1
                     msg = f"Saved {slam.num_frames} kf / {n_ply:,} pts -> {save_dir}"
@@ -620,10 +901,43 @@ def run_live_camera_ui(
                     print(f"[live-ui] {msg}", flush=True)
                 continue
 
-            # Ingest next accepted keyframe
+            # Ingest next accepted keyframe; when GPU is idle, run rolling updates for low latency
             try:
-                rgb, ts, sharp = kf_queue.get(timeout=0.1)
+                rgb, ts, sharp = kf_queue.get(timeout=0.08)
             except queue.Empty:
+                last_cov = slam.submaps[-1].frame_indices[-1] + 1 if slam.submaps else 0
+                new_unsolved = slam.num_frames - last_cov
+                should_init = (len(slam.submaps) == 0) and (slam.num_frames >= init_min_kf)
+                should_roll = (len(slam.submaps) >= 1) and (new_unsolved >= rolling_min_new)
+                if should_init or should_roll:
+                    next_sm = len(slam.submaps)
+                    will_anchor = ((next_sm + 1) % slam.cfg.anchor_every == 0) and (next_sm + 1 >= 4)
+                    with state.lock:
+                        state.solving = "anchor" if will_anchor else "submap"
+                        state.status = (
+                            f"Solving submap {next_sm + 1} + global anchor..."
+                            if will_anchor
+                            else (
+                                f"Initializing 3D map ({slam.num_frames} kf)..."
+                                if should_init
+                                else f"Updating map (+{new_unsolved} kf)..."
+                            )
+                        )
+                    upd = slam.flush_window(force_anchor=False)
+                    if upd is not None:
+                        tag = " + global anchor" if upd.anchor_updated else ""
+                        _refresh_map_snapshot(
+                            state,
+                            slam,
+                            f"Live · {len(slam.submaps)} submaps ({slam.num_frames} kf){tag}",
+                            pnp_tracker=pnp_tracker,
+                        )
+                        p = upd.latest_c2w[:3, 3]
+                        print(
+                            f"[live-ui] rolling sm {upd.submap_idx:02d}{tag} | kf={upd.num_frames} | "
+                            f"pts={state.num_points:,} | pos=({p[0]:+.2f},{p[1]:+.2f},{p[2]:+.2f})",
+                            flush=True,
+                        )
                 continue
 
             will_solve = (slam.num_frames + 1 - slam._next_window_start) >= slam.cfg.window
@@ -646,6 +960,7 @@ def run_live_camera_ui(
                     state,
                     slam,
                     f"Live · {len(slam.submaps)} submaps ({slam.num_frames} kf){tag}",
+                    pnp_tracker=pnp_tracker,
                 )
                 p = upd.latest_c2w[:3, 3]
                 print(
@@ -658,7 +973,7 @@ def run_live_camera_ui(
                     state.kf_accepted = slam.num_frames
                     state.kf_buffered = max(0, slam.num_frames - slam._next_window_start)
                     if not slam.submaps and not state.paused:
-                        state.status = f"Capturing — walk to init ({slam.num_frames}/{cfg.window} kf)"
+                        state.status = f"Capturing — walk to init ({slam.num_frames}/{init_min_kf} kf)"
     except KeyboardInterrupt:
         print("\n[live-ui] Shutting down and saving current map...", flush=True)
     finally:
@@ -807,6 +1122,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <span>Submaps <b id="m-sm">0</b></span>
       <span>Anchors <b id="m-anc">0</b></span>
       <span>Pts <b id="m-pts">0</b></span>
+      <span>PnP <b id="m-pnp">—</b></span>
       <span>Pace <b id="m-pace">—</b></span>
       <span>VRAM <b id="m-vram">—</b></span>
     </div>
@@ -903,6 +1219,8 @@ let pointsObj = null;
 let trajObj = null;
 let startMarker = null;
 let activeCamObj = null;
+let liveTrailObj = null;
+let activeCamScale = 0.22;
 let camsGroup = new THREE.Group();
 camsGroup.visible = false;
 mapGroup.add(camsGroup);
@@ -970,15 +1288,84 @@ function buildCameraFrustum(c2wArr, scale, colorHex, solid) {
   return g;
 }
 
+function buildUnitFrustum(colorHex) {
+  const g = new THREE.Group();
+  const d = 1.0, w = 0.72, h = 0.44;
+  const pts = [
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(-w, -h, d),
+    new THREE.Vector3(w, -h, d),
+    new THREE.Vector3(w, h, d),
+    new THREE.Vector3(-w, h, d),
+  ];
+  const edges = [[0,1],[0,2],[0,3],[0,4],[1,2],[2,3],[3,4],[4,1]];
+  const mat = new THREE.MeshBasicMaterial({ color: colorHex });
+  for (const [i, j] of edges) g.add(makeThickEdge(pts[i], pts[j], 0.048, mat));
+  const headMesh = new THREE.Mesh(new THREE.SphereGeometry(0.10, 12, 12), mat);
+  g.add(headMesh);
+  g.matrixAutoUpdate = false;
+  return g;
+}
+
+function updateLiveHead(liveC2w, liveTrail) {
+  if (!liveC2w || liveC2w.length !== 16) {
+    if (activeCamObj) activeCamObj.visible = false;
+    if (liveTrailObj) liveTrailObj.visible = false;
+    return;
+  }
+  if (!activeCamObj) {
+    activeCamObj = buildUnitFrustum(0xfde047);
+    mapGroup.add(activeCamObj);
+  }
+  activeCamObj.visible = true;
+  const M = new THREE.Matrix4().fromArray(liveC2w).transpose();
+  const head = new THREE.Vector3(M.elements[12], M.elements[13], M.elements[14]);
+  M.scale(new THREE.Vector3(activeCamScale, activeCamScale, activeCamScale));
+  activeCamObj.matrix.copy(M);
+
+  // Live dashed/bright trail from latest solved keyframe to current PnP camera head
+  if (liveTrail && liveTrail.length >= 2) {
+    const arr = new Float32Array(liveTrail.length * 3);
+    for (let i = 0; i < liveTrail.length; i++) {
+      arr[i * 3] = liveTrail[i][0];
+      arr[i * 3 + 1] = liveTrail[i][1];
+      arr[i * 3 + 2] = liveTrail[i][2];
+    }
+    if (liveTrailObj) {
+      mapGroup.remove(liveTrailObj);
+      disposeObject(liveTrailObj);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    const mat = new THREE.LineDashedMaterial({ color: 0xfde047, dashSize: 0.08, gapSize: 0.04 });
+    liveTrailObj = new THREE.Line(geo, mat);
+    liveTrailObj.computeLineDistances();
+    mapGroup.add(liveTrailObj);
+  } else if (liveTrailObj) {
+    liveTrailObj.visible = false;
+  }
+
+  if (followMode && hasFramedOnce && lastHeadPos) {
+    const delta = new THREE.Vector3().subVectors(head, lastHeadPos);
+    if (delta.length() < lastSceneRadius * 1.5) {
+      controls.target.add(delta);
+      camera.position.add(delta);
+    }
+  }
+  lastHeadPos = head.clone();
+}
+
 function rebuildTrajectory(traj, latestC2w, camC2wList) {
   if (trajObj) { mapGroup.remove(trajObj); disposeObject(trajObj); trajObj = null; }
   if (startMarker) { mapGroup.remove(startMarker); disposeObject(startMarker); startMarker = null; }
-  if (activeCamObj) { mapGroup.remove(activeCamObj); disposeObject(activeCamObj); activeCamObj = null; }
   while (camsGroup.children.length) {
     const c = camsGroup.children.pop();
     disposeObject(c);
   }
-  if (!traj || traj.length === 0) return;
+  if (!traj || traj.length === 0) {
+    updateLiveHead(null, []);
+    return;
+  }
 
   // Deduplicate near-identical points so TubeGeometry tangent frames stay well-defined
   const pts = [];
@@ -1018,27 +1405,15 @@ function rebuildTrajectory(traj, latestC2w, camC2wList) {
   startMarker.position.copy(pts[0]);
   mapGroup.add(startMarker);
 
-  // Active bold yellow camera frustum
-  if (latestC2w) {
-    const fScale = Math.max(0.14, Math.min(1.2, span * 0.075));
-    activeCamObj = buildCameraFrustum(latestC2w, fScale, 0xfde047, true);
-    mapGroup.add(activeCamObj);
-  }
+  // Update active frustum scale for smooth 8Hz live PnP updates
+  activeCamScale = Math.max(0.14, Math.min(1.2, span * 0.075));
+  if (latestC2w) updateLiveHead(latestC2w, []);
 
   // Optional keyframe camera frustums (off by default, togglable)
   if (camC2wList && camC2wList.length) {
     const cScale = Math.max(0.09, Math.min(0.6, span * 0.045));
     for (const c of camC2wList) camsGroup.add(buildCameraFrustum(c, cScale, 0x38bdf8, false));
   }
-
-  // Follow mode: shift OrbitControls target smoothly by latest head delta
-  const head = pts[pts.length - 1];
-  if (followMode && hasFramedOnce && lastHeadPos) {
-    const delta = new THREE.Vector3().subVectors(head, lastHeadPos);
-    controls.target.add(delta);
-    camera.position.add(delta);
-  }
-  lastHeadPos = head.clone();
 }
 
 async function fetchAndUpdatePoints() {
@@ -1144,7 +1519,10 @@ function showToast(msg) {
   setTimeout(() => { el.style.display = 'none'; }, 4000);
 }
 
+let stateInFlight = false;
 async function pollState() {
+  if (stateInFlight) return;
+  stateInFlight = true;
   try {
     const resp = await fetch('/api/state', { cache: 'no-store' });
     if (!resp.ok) return;
@@ -1158,6 +1536,7 @@ async function pollState() {
     document.getElementById('m-sm').textContent = st.submaps;
     document.getElementById('m-anc').textContent = st.anchors;
     document.getElementById('m-pts').textContent = st.num_points >= 1000 ? (st.num_points / 1000).toFixed(0) + 'k' : st.num_points;
+    document.getElementById('m-pnp').textContent = st.pnp_inliers > 0 ? st.pnp_inliers : '—';
     document.getElementById('m-pace').textContent = st.sec_per_kf > 0 ? st.sec_per_kf.toFixed(2) + 's/kf' : (st.min_dt.toFixed(2) + 's');
     document.getElementById('m-vram').textContent = st.vram_gib > 0 ? st.vram_gib.toFixed(1) + 'G' : '—';
 
@@ -1183,13 +1562,14 @@ async function pollState() {
     fill.style.background = ratio >= 1.0 ? '#22c55e' : '#38bdf8';
 
     // Init banner visibility
+    const initTarget = Math.min(st.window, Math.max(8, st.overlap));
     const banner = document.getElementById('init-banner');
     if (st.submaps === 0) {
       banner.style.display = 'block';
       document.getElementById('init-sub').textContent = st.solving === 'loading'
         ? 'Loading LoopMap weights on GPU...'
-        : (st.solving !== 'idle' ? st.status : `Collecting keyframes: ${st.kf_accepted} / ${st.window} (or tap Solve)`);
-      document.getElementById('init-fill').style.width = Math.min(100, (st.kf_accepted / Math.max(1, st.window)) * 100) + '%';
+        : (st.solving !== 'idle' ? st.status : `Collecting keyframes: ${st.kf_accepted} / ${initTarget} (or tap Solve)`);
+      document.getElementById('init-fill').style.width = Math.min(100, (st.kf_accepted / Math.max(1, initTarget)) * 100) + '%';
     } else {
       banner.style.display = 'none';
     }
@@ -1204,10 +1584,20 @@ async function pollState() {
     if (st.map_version !== lastMapVersion) {
       lastMapVersion = st.map_version;
       if (st.submaps === 0) { hasFramedOnce = false; lastHeadPos = null; }
-      rebuildTrajectory(st.traj, st.latest_c2w, st.cam_c2w);
+      const mapResp = await fetch('/api/map', { cache: 'no-store' });
+      if (mapResp.ok) {
+        const mp = await mapResp.json();
+        rebuildTrajectory(mp.traj, mp.latest_c2w, mp.cam_c2w);
+      }
       await fetchAndUpdatePoints();
     }
+
+    // Always update live PnP camera frustum + dashed live trail at ~8 Hz!
+    if (st.submaps > 0 && st.live_c2w) {
+      updateLiveHead(st.live_c2w, st.live_trail || []);
+    }
   } catch (_) {}
+  finally { stateInFlight = false; }
 }
 
 // Live camera PiP refresh loop (~5 fps, pauses when collapsed)
@@ -1279,7 +1669,7 @@ window.addEventListener('resize', () => {
   renderer.setSize(wrap.clientWidth, wrap.clientHeight);
 });
 
-setInterval(pollState, 400);
+setInterval(pollState, 125);
 setInterval(pollLiveFrame, 200);
 pollState();
 pollLiveFrame();

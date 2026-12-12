@@ -290,7 +290,7 @@ class InterlacedLoopMapSLAM:
         if not self.submaps:
             fidxs = list(range(0, self.num_frames))
         else:
-            start = max(0, min(self._next_window_start, self.num_frames - max(self.cfg.overlap + 2, 10)))
+            start = max(0, min(self._next_window_start, self.num_frames - self.cfg.window))
             fidxs = list(range(start, self.num_frames))
         self._next_window_start = max(0, self.num_frames - self.cfg.overlap)
         return self._process_window(fidxs, force_anchor=force_anchor)
