@@ -329,9 +329,7 @@ def _refresh_map_snapshot(
         if slam.cfg.device.startswith("cuda") and torch.cuda.is_available()
         else 0.0
     )
-    covered = max(1, slam.submaps[-1].frame_indices[-1] + 1) if slam.submaps else 1
-    gpu_s = slam.t_submaps + slam.t_anchors + slam.t_loops + slam.t_align + slam.t_opt
-    sec_per_kf = gpu_s / covered if slam.submaps else 0.0
+    sec_per_kf = slam.steady_sec_per_kf if slam.submaps else 0.0
 
     with state.lock:
         state.submaps = len(slam.submaps)
@@ -690,7 +688,10 @@ def run_live_camera_ui(
                                 )
                             )
                         )
-                    upd = slam.flush_window(force_anchor=should_idle_anchor)
+                    if should_idle_anchor and new_unsolved < 3:
+                        upd = slam.run_global_anchor()
+                    else:
+                        upd = slam.flush_window(force_anchor=should_idle_anchor)
                     if should_idle_anchor or (upd is not None and upd.anchor_updated):
                         last_anchored_submaps = len(slam.submaps)
                     if upd is not None:
@@ -702,9 +703,15 @@ def run_live_camera_ui(
                         )
                         p = upd.latest_c2w[:3, 3]
                         kind_lbl = "idle-anchor" if should_idle_anchor else "rolling sm"
+                        anc_diag = (
+                            f" | anc={len(slam.last_anchor_fidxs)} gaps={upd.snapped_gaps} gated={upd.gated_submaps}"
+                            if upd.anchor_updated
+                            else ""
+                        )
                         print(
                             f"[live-ui] {kind_lbl} {upd.submap_idx:02d}{tag} | kf={upd.num_frames} | "
-                            f"pts={state.num_points:,} | pos=({p[0]:+.2f},{p[1]:+.2f},{p[2]:+.2f})",
+                            f"pts={state.num_points:,} | min_dt={state.min_dt:.2f}s ({state.sec_per_kf:.2f}s/kf){anc_diag} | "
+                            f"pos=({p[0]:+.2f},{p[1]:+.2f},{p[2]:+.2f})",
                             flush=True,
                         )
                     else:
@@ -736,9 +743,15 @@ def run_live_camera_ui(
                     f"Live · {len(slam.submaps)} submaps ({slam.num_frames} kf){tag}",
                 )
                 p = upd.latest_c2w[:3, 3]
+                anc_diag = (
+                    f" | anc={len(slam.last_anchor_fidxs)} gaps={upd.snapped_gaps} gated={upd.gated_submaps}"
+                    if upd.anchor_updated
+                    else ""
+                )
                 print(
                     f"[live-ui] submap {upd.submap_idx:02d}{tag} | kf={upd.num_frames} | "
-                    f"pts={state.num_points:,} | pos=({p[0]:+.2f},{p[1]:+.2f},{p[2]:+.2f})",
+                    f"pts={state.num_points:,} | min_dt={state.min_dt:.2f}s ({state.sec_per_kf:.2f}s/kf){anc_diag} | "
+                    f"pos=({p[0]:+.2f},{p[1]:+.2f},{p[2]:+.2f})",
                     flush=True,
                 )
             else:
