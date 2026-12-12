@@ -584,7 +584,7 @@ def run_live_camera_ui(
                     with state.lock:
                         state.solving = "submap"
                         state.status = f"Solving {slam.num_frames} buffered keyframes..."
-                    upd = slam.flush_window(force_anchor=False)
+                    upd = slam.flush_window(force_anchor=(len(slam.submaps) >= 3))
                     if upd is not None:
                         _refresh_map_snapshot(
                             state,
