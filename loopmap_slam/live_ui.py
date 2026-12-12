@@ -587,6 +587,8 @@ def run_live_camera_ui(
     )
 
     save_counter = 0
+    last_kf_time = time.monotonic()
+    last_anchored_submaps = 0
     try:
         while not state.stop_event.is_set():
             # Handle Reset request
@@ -598,6 +600,8 @@ def run_live_camera_ui(
                     except queue.Empty:
                         break
                 slam.reset()
+                last_kf_time = time.monotonic()
+                last_anchored_submaps = 0
                 if cfg.device.startswith("cuda") and torch.cuda.is_available():
                     torch.cuda.empty_cache()
                     torch.cuda.reset_peak_memory_stats()
@@ -615,6 +619,8 @@ def run_live_camera_ui(
                         state.status = f"Solving {slam.num_frames} buffered keyframes..."
                     upd = slam.flush_window(force_anchor=(len(slam.submaps) >= 3))
                     if upd is not None:
+                        if upd.anchor_updated or len(slam.submaps) >= 4:
+                            last_anchored_submaps = len(slam.submaps)
                         _refresh_map_snapshot(
                             state,
                             slam,
@@ -638,6 +644,7 @@ def run_live_camera_ui(
                         state.solving = "saving"
                         state.status = "Flushing final submap & exporting PLY..."
                     slam.finish()
+                    last_anchored_submaps = len(slam.submaps)
                     _refresh_map_snapshot(state, slam, "Exporting files...")
                     save_dir, n_ply = _save_walk_outputs(slam, out_dir, save_counter, indoor=indoor, no_ply=no_ply)
                     save_counter += 1
@@ -649,29 +656,43 @@ def run_live_camera_ui(
                     print(f"[live-ui] {msg}", flush=True)
                 continue
 
-            # Ingest next accepted keyframe; when GPU is idle, run rolling updates for low latency
+            # Ingest next accepted keyframe; when GPU is idle, run rolling updates or idle auto-anchor
             try:
                 rgb, ts, sharp = kf_queue.get(timeout=0.08)
+                last_kf_time = time.monotonic()
             except queue.Empty:
                 last_cov = slam.submaps[-1].frame_indices[-1] + 1 if slam.submaps else 0
                 new_unsolved = slam.num_frames - last_cov
                 should_init = (len(slam.submaps) == 0) and (slam.num_frames >= init_min_kf)
                 should_roll = (len(slam.submaps) >= 1) and (new_unsolved >= rolling_min_new)
-                if should_init or should_roll:
+                should_idle_anchor = (
+                    (not should_init)
+                    and (not should_roll)
+                    and (time.monotonic() - last_kf_time) >= 4.0
+                    and len(slam.submaps) >= 4
+                    and (len(slam.submaps) - last_anchored_submaps) >= 2
+                )
+                if should_init or should_roll or should_idle_anchor:
                     next_sm = len(slam.submaps)
-                    will_anchor = ((next_sm + 1) % slam.cfg.anchor_every == 0) and (next_sm + 1 >= 4)
+                    will_anchor = should_idle_anchor or (((next_sm + 1) % slam.cfg.anchor_every == 0) and (next_sm + 1 >= 4))
                     with state.lock:
                         state.solving = "anchor" if will_anchor else "submap"
                         state.status = (
-                            f"Solving submap {next_sm + 1} + global anchor..."
-                            if will_anchor
+                            "Auto-anchoring global map..."
+                            if should_idle_anchor
                             else (
-                                f"Initializing 3D map ({slam.num_frames} kf)..."
-                                if should_init
-                                else f"Updating map (+{new_unsolved} kf)..."
+                                f"Solving submap {next_sm + 1} + global anchor..."
+                                if will_anchor
+                                else (
+                                    f"Initializing 3D map ({slam.num_frames} kf)..."
+                                    if should_init
+                                    else f"Updating map (+{new_unsolved} kf)..."
+                                )
                             )
                         )
-                    upd = slam.flush_window(force_anchor=False)
+                    upd = slam.flush_window(force_anchor=should_idle_anchor)
+                    if should_idle_anchor or (upd is not None and upd.anchor_updated):
+                        last_anchored_submaps = len(slam.submaps)
                     if upd is not None:
                         tag = " + global anchor" if upd.anchor_updated else ""
                         _refresh_map_snapshot(
@@ -680,11 +701,15 @@ def run_live_camera_ui(
                             f"Live · {len(slam.submaps)} submaps ({slam.num_frames} kf){tag}",
                         )
                         p = upd.latest_c2w[:3, 3]
+                        kind_lbl = "idle-anchor" if should_idle_anchor else "rolling sm"
                         print(
-                            f"[live-ui] rolling sm {upd.submap_idx:02d}{tag} | kf={upd.num_frames} | "
+                            f"[live-ui] {kind_lbl} {upd.submap_idx:02d}{tag} | kf={upd.num_frames} | "
                             f"pts={state.num_points:,} | pos=({p[0]:+.2f},{p[1]:+.2f},{p[2]:+.2f})",
                             flush=True,
                         )
+                    else:
+                        with state.lock:
+                            state.solving = "idle"
                 continue
 
             will_solve = (slam.num_frames + 1 - slam._next_window_start) >= slam.cfg.window
@@ -702,6 +727,8 @@ def run_live_camera_ui(
             upd = slam.add_frame(rgb, ts, pre_filtered_sharpness=sharp)
 
             if upd is not None:
+                if upd.anchor_updated:
+                    last_anchored_submaps = len(slam.submaps)
                 tag = " + global anchor" if upd.anchor_updated else ""
                 _refresh_map_snapshot(
                     state,
