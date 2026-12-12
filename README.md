@@ -36,7 +36,7 @@ loopmap-slam /path/to/dataset_or_video -o ./out --auto-keyframe
 loopmap-slam /dev/video0 -o ./live_out --indoor --ui
 ```
 
-Useful flags: `--indoor`, `--drone`, `--ui`, `--ui-port 8796`, `--fps 3.0`, `--duration 60`, `--ref-gt groundtruth.txt`, `--checkpoint /path/to/model.safetensors`.
+Useful flags: `--indoor`, `--drone`, `--ui`, `--ui-port 8796`, `--calib cam.yaml` (calibrate wide/fisheye lenses via `loopmap-calibrate video.mp4 --cols 11 --rows 8 -o cam.yaml`), `--fps 3.0`, `--duration 60`, `--ref-gt groundtruth.txt`, `--checkpoint /path/to/model.safetensors`.
 
 ## ROS 2 Jazzy
 

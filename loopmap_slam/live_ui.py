@@ -12,7 +12,7 @@ import socket
 import struct
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -391,6 +391,7 @@ def run_live_camera_ui(
     cam_height: int = 720,
     indoor: bool = False,
     no_ply: bool = False,
+    rectifier: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> None:
     """Start the live 3D WebUI HTTP server, background V4L2 camera thread, and GPU SLAM loop."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -495,6 +496,9 @@ def run_live_camera_ui(
                 if rec_count % 10 == 0:
                     with state.lock:
                         state.rec_frames = rec_count
+
+            if rectifier is not None:
+                bgr = rectifier(bgr)
 
             # Encode compact preview JPEG at ~8 Hz for silky live camera PiP
             if (now - last_preview) >= 0.12:

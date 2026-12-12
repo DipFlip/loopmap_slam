@@ -207,3 +207,22 @@ def test_live_ui_binary_points_and_zup_transform():
     zup = _c2w_to_zup(c2w)
     assert np.allclose(zup[0, :3, 3], [2.0, 0.0, 1.0])
     assert abs(np.linalg.det(zup[0, :3, :3]) - 1.0) < 1e-9
+
+
+def test_camera_calibration_yaml_and_rectifier_roundtrip(tmp_path=None):
+    import tempfile
+    from pathlib import Path
+    from loopmap_slam.calib import CameraCalibration, load_camera_rectifier
+
+    K = np.array([[600.0, 0.0, 640.0], [0.0, 600.0, 360.0], [0.0, 0.0, 1.0]])
+    D = np.array([-0.32, 0.11, 0.0, 0.0, -0.02])
+    cal = CameraCalibration(width=1280, height=720, K=K, D=D, model="plumb_bob", reproj_rmse_px=0.42)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "cam.yaml"
+        cal.save_yaml(p)
+        rect = load_camera_rectifier(p)
+        img = np.full((720, 1280, 3), 128, dtype=np.uint8)
+        out = rect(img)
+        assert out.shape == img.shape
+        assert out.dtype == np.uint8
+        assert int(out.min()) > 100  # border-free crop has zero black edges
