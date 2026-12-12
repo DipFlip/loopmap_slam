@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -195,26 +196,50 @@ def calibrate_camera_from_video(
     if board_cols > 3 and board_rows > 3:
         candidates.append((board_cols - 1, board_rows - 1))
 
-    # Pick whichever board inner-corner dimensions yield detections
+    # Pick whichever board inner-corner dimensions yield detections (fast parallel probe first)
+    probe_idxs = np.linspace(0, len(frames) - 1, min(16, len(frames)), dtype=int)
+    probe_frames = [frames[i] for i in probe_idxs]
     chosen_pattern: tuple[int, int] | None = None
-    det_corners: list[tuple[np.ndarray, float, np.ndarray]] = []  # (corners, sharpness, center_xy)
+    best_probe_hits = 0
+    fast_flags = cv2.CALIB_CB_NORMALIZE_IMAGE
+    subpix_crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-4)
 
-    sb_flags = cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY
-    for pat in candidates:
-        found: list[tuple[np.ndarray, float, np.ndarray]] = []
-        for bgr in frames:
-            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            ok, corners = cv2.findChessboardCornersSB(gray, pat, flags=sb_flags)
-            if not ok or corners is None:
-                continue
-            sharp = float(cv2.Laplacian(gray, cv2.CV_32F).var())
-            ctr = corners.reshape(-1, 2).mean(axis=0)
-            found.append((corners.astype(np.float32), sharp, ctr))
-        if len(found) > len(det_corners):
-            det_corners = found
-            chosen_pattern = pat
-        if len(det_corners) >= 15:
-            break
+    prev_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        for pat in candidates:
+            def _probe(bgr: np.ndarray) -> bool:
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                ok, _ = cv2.findChessboardCornersSB(gray, pat, flags=fast_flags)
+                return bool(ok)
+
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                hits = sum(ex.map(_probe, probe_frames))
+            if hits > best_probe_hits:
+                best_probe_hits = hits
+                chosen_pattern = pat
+
+        det_corners: list[tuple[np.ndarray, float, np.ndarray]] = []  # (corners, sharpness, center_xy)
+        if chosen_pattern is not None and best_probe_hits > 0:
+            if len(frames) > 140:
+                use_frames = [frames[i] for i in np.linspace(0, len(frames) - 1, 140, dtype=int)]
+            else:
+                use_frames = frames
+
+            def _detect(bgr: np.ndarray) -> tuple[np.ndarray, float, np.ndarray] | None:
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                ok, corners = cv2.findChessboardCornersSB(gray, chosen_pattern, flags=fast_flags)
+                if not ok or corners is None:
+                    return None
+                corners = cv2.cornerSubPix(gray, corners.astype(np.float32), (5, 5), (-1, -1), subpix_crit)
+                sharp = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+                ctr = corners.reshape(-1, 2).mean(axis=0)
+                return (corners.astype(np.float32), sharp, ctr)
+
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                det_corners = [r for r in ex.map(_detect, use_frames) if r is not None]
+    finally:
+        cv2.setNumThreads(prev_threads)
 
     if chosen_pattern is None or len(det_corners) < 8:
         raise RuntimeError(
@@ -257,22 +282,20 @@ def calibrate_camera_from_video(
     obj_pts = [objp for _ in selected]
     img_pts = [d[0] for d in selected]
 
-    # 1. Standard rational pinhole calibration (k1, k2, p1, p2, k3, k4, k5, k6)
-    rms_rat, K_rat, D_rat, _, _ = cv2.calibrateCamera(
-        obj_pts, img_pts, (W, H), None, None, flags=cv2.CALIB_RATIONAL_MODEL
-    )
-    cal_rat = CameraCalibration(
-        width=W, height=H, K=K_rat, D=D_rat.ravel(), model="rational_polynomial", reproj_rmse_px=float(rms_rat)
+    # 1. Standard 5-parameter Brown-Conrady pinhole calibration (k1, k2, p1, p2, k3)
+    rms_pb, K_pb, D_pb, _, _ = cv2.calibrateCamera(obj_pts, img_pts, (W, H), None, None)
+    cal_pb = CameraCalibration(
+        width=W, height=H, K=K_pb, D=D_pb.ravel(), model="plumb_bob", reproj_rmse_px=float(rms_pb)
     )
 
-    # 2. OpenCV Fisheye (equidistant) calibration (k1, k2, k3, k4)
+    # 2. OpenCV Fisheye (equidistant) calibration (k1, k2, k3, k4) for ultra-wide >140 deg lenses
     cal_fish: CameraCalibration | None = None
     try:
         obj_f = [objp.reshape(1, -1, 3).astype(np.float64) for _ in selected]
         img_f = [d[0].reshape(1, -1, 2).astype(np.float64) for d in selected]
         K_f = np.eye(3, dtype=np.float64)
         D_f = np.zeros((4, 1), dtype=np.float64)
-        f_flags = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_CHECK_COND | cv2.fisheye.CALIB_FIX_SKEW
+        f_flags = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW
         rms_fish, K_f, D_f, _, _ = cv2.fisheye.calibrate(
             obj_f, img_f, (W, H), K_f, D_f, None, None, flags=f_flags
         )
@@ -282,10 +305,10 @@ def calibrate_camera_from_video(
     except cv2.error:
         cal_fish = None
 
-    # Prefer fisheye when competitive (within 15% of rational RMSE) because equidistant extrapolates
-    # much more cleanly near wide-angle image corners than rational polynomials!
-    best = cal_rat
-    if cal_fish is not None and cal_fish.reproj_rmse_px <= cal_rat.reproj_rmse_px * 1.15:
+    # Prefer plumb_bob (clean rectilinear pinhole + tangential decentering) unless equidistant
+    # achieves meaningfully lower RMSE (>15% better, typical of >140 deg true fisheye lenses).
+    best = cal_pb
+    if cal_fish is not None and cal_fish.reproj_rmse_px < cal_pb.reproj_rmse_px * 0.85:
         best = cal_fish
 
     if out_yaml is not None:
@@ -295,7 +318,7 @@ def calibrate_camera_from_video(
         "pattern": list(chosen_pattern),
         "total_detected": len(det_corners),
         "used_views": len(selected),
-        "rational_rmse_px": round(float(cal_rat.reproj_rmse_px), 4),
+        "plumb_bob_rmse_px": round(float(cal_pb.reproj_rmse_px), 4),
         "fisheye_rmse_px": round(float(cal_fish.reproj_rmse_px), 4) if cal_fish is not None else None,
         "selected_model": best.model,
         "selected_rmse_px": round(float(best.reproj_rmse_px), 4),
