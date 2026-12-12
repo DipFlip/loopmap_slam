@@ -462,7 +462,11 @@ class InterlacedLoopMapSLAM:
             prev = self.submaps[m - 1]
             prev_map = {gi: li for li, gi in enumerate(prev.frame_indices)}
             shared = [(prev_map[gi], li) for li, gi in enumerate(fidxs) if gi in prev_map]
-            T_prev_curr, rel_err, _ = align_submaps_dense(prev, sm, shared, seed=100 + m)
+            T_prev_curr, rel_err, rot_err = align_submaps_dense(prev, sm, shared, seed=100 + m)
+            if (rel_err > 0.08 or rot_err > 8.0) and len(shared) >= 4:
+                T_c, rel_c, rot_c, n_inl = align_submap_to_anchor_consensus(prev, sm, shared, seed=100 + m)
+                if n_inl >= 2 and (rel_c < rel_err or rot_c < rot_err):
+                    T_prev_curr, rel_err, rot_err = T_c, rel_c, rot_c
             odom_w = float(np.clip(0.025 / max(rel_err, 0.012), 0.6, 2.2))
             self.odom_edges.append((m - 1, m, T_prev_curr, odom_w))
             self.odom_poses.append(sim3_compose(self.odom_poses[m - 1], T_prev_curr))
@@ -596,9 +600,16 @@ class InterlacedLoopMapSLAM:
                         anc_fidxs2, a_poses2, a_weights2, a_rel_errs2, a_rot_errs2, snapped_gaps2, valid_mask2
                     )
 
-        # Shattered-anchor safety gate: never corrupt the pose graph if sparse anchor lost overlap
+        # Shattered-anchor safety gate: reject sparse long-horizon anchors that fragment across
+        # multiple transitions, while never discarding dense anchors on short/medium runs where
+        # 1-2 disagreements typically indicate a broken local odometry edge the anchor must repair.
         gap_frac = len(snapped_gaps) / max(1, len(self.odom_edges))
-        shattered = gap_frac > self.cfg.max_anchor_gap_frac
+        anchor_coverage = len(anc_fidxs) / max(1, self.num_frames)
+        shattered = (
+            len(snapped_gaps) >= 3
+            and gap_frac > self.cfg.max_anchor_gap_frac
+            and anchor_coverage < 0.45
+        )
         if shattered:
             self.anchor_rejected_shattered += 1
             use_anchors: list[Sim3 | None] = [None] * len(self.submaps)
