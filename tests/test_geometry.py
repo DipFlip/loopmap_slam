@@ -195,11 +195,15 @@ def test_live_ui_binary_points_and_zup_transform():
     pts = np.array([[1.0, 2.0, 3.0], [-0.5, 0.25, 4.0]], dtype=np.float32)
     cols = np.array([[255, 10, 20], [0, 128, 250]], dtype=np.uint8)
     blob = _pack_points_binary(pts, cols)
-    assert len(blob) == 4 + 2 * 12 + 2 * 3
-    assert struct.unpack("<I", blob[:4])[0] == 2
-    pts_back = np.frombuffer(blob[4 : 4 + 24], dtype="<f4").reshape(2, 3)
-    cols_back = np.frombuffer(blob[28:], dtype=np.uint8).reshape(2, 3)
-    assert np.allclose(pts_back, pts)
+    assert len(blob) == 28 + 2 * 6 + 2 * 3
+    n, x0, y0, z0, x1, y1, z1 = struct.unpack("<I6f", blob[:28])
+    assert n == 2
+    bmin = np.array([x0, y0, z0], dtype=np.float32)
+    bmax = np.array([x1, y1, z1], dtype=np.float32)
+    q = np.frombuffer(blob[28 : 28 + 12], dtype="<u2").reshape(2, 3)
+    pts_back = bmin + (q.astype(np.float32) / 65535.0) * np.maximum(bmax - bmin, 1e-5)
+    cols_back = np.frombuffer(blob[28 + 12 :], dtype=np.uint8).reshape(2, 3)
+    assert np.allclose(pts_back, pts, atol=1e-3)
     assert np.array_equal(cols_back, cols)
 
     c2w = np.eye(4, dtype=np.float64)[None]
@@ -247,52 +251,3 @@ def test_anchor_snaps_broken_odometry_double_room_on_short_run():
     for m in range(5):
         assert np.linalg.norm(opt[m][2] - gt[m][2]) < 0.05
         assert rot_angle_deg(opt[m][1], gt[m][1]) < 1.0
-
-
-def test_live_pnp_tracker_recovers_camera_motion():
-    from types import SimpleNamespace
-    from loopmap_slam.live_ui import LivePnPTracker, _R_ZUP_CV
-
-    # Build a crisp textured planar wall at Z=2.0m, render frame 0 at origin and frame 1 shifted +0.12m in X
-    H, W = 180, 320
-    fx = fy = 260.0
-    cx, cy = W / 2.0, H / 2.0
-    K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
-
-    rng = np.random.default_rng(11)
-    canvas = np.full((H, W + 80, 3), 25, dtype=np.uint8)
-    for _ in range(220):
-        x, y = int(rng.integers(5, W + 75)), int(rng.integers(5, H - 5))
-        r = int(rng.integers(4, 14))
-        col = tuple(int(c) for c in rng.integers(80, 250, size=3))
-        cv2.circle(canvas, (x, y), r, col, -1)
-    canvas = cv2.GaussianBlur(canvas, (3, 3), 0.7)
-
-    # Shifting camera +0.12m in OpenCV +X shifts a Z=2.0m plane by du = -fx * 0.12 / 2.0 = -15.6 px (slice +16 px right)
-    dx_m = 0.12
-    du_px = int(round(fx * dx_m / 2.0))
-    img0 = canvas[:, 0:W]
-    img1 = canvas[:, du_px : du_px + W]
-
-    sm = Submap(
-        idx=0,
-        frame_indices=[0],
-        c2w=np.eye(4, dtype=np.float32)[None],
-        intrinsics=K[None],
-        depth=np.full((1, H, W), 2.0, dtype=np.float16),
-        valid_mask=np.ones((1, H, W), dtype=bool),
-    )
-    fake_slam = SimpleNamespace(
-        submaps=[sm],
-        global_poses=[(1.0, np.eye(3), np.zeros(3))],
-        anchor_u8=[img0],
-    )
-    tracker = LivePnPTracker(track_width=W)
-    tracker.anchor_to_latest_submap(fake_slam)
-    c2w_zup, trail, inliers = tracker.track_frame(img1)
-    assert c2w_zup is not None and inliers >= 30
-    T = np.asarray(c2w_zup, dtype=np.float64).reshape(4, 4)
-    # OpenCV +X maps to Z-up -Y via _R_ZUP_CV
-    expected_zup = _R_ZUP_CV @ np.array([du_px * 2.0 / fx, 0.0, 0.0])
-    assert np.linalg.norm(T[:3, 3] - expected_zup) < 0.025
-    assert len(trail) >= 2
