@@ -135,6 +135,9 @@ class InterlacedLoopMapSLAM:
         self.sharpness: list[float] = []
         self.rejected_frames: int = 0
         self.skipped_static_frames: int = 0
+        self.last_parallax: float = 0.0
+        self.last_filter_reason: str = "ok"
+        self.last_anchor_fidxs: list[int] = []
 
         # Streaming submap & graph state
         self.submaps: list[Submap] = []
@@ -193,7 +196,7 @@ class InterlacedLoopMapSLAM:
 
         do_filter = self.cfg.filter_bad_frames if run_quality_filter is None else run_quality_filter
         if do_filter:
-            ok, _, sharp = is_valid_frame(
+            ok, reason, sharp = is_valid_frame(
                 rgb_u8,
                 min_channel_std=self.cfg.min_channel_std,
                 max_green_frac=self.cfg.max_green_frac,
@@ -202,6 +205,8 @@ class InterlacedLoopMapSLAM:
             if not ok:
                 with self._kf_lock:
                     self.rejected_frames += 1
+                    self.last_filter_reason = reason
+                    self.last_parallax = 0.0
                 return False, 0.0
         else:
             sharp = compute_sharpness(rgb_u8)
@@ -213,10 +218,15 @@ class InterlacedLoopMapSLAM:
                         self._kf_selector._ema_sec_per_kf or self.cfg.min_keyframe_dt,
                         queue_pressure=queue_pressure,
                     )
-                keep_kf, _ = self._kf_selector.should_accept(rgb_u8, timestamp)
+                keep_kf, parallax = self._kf_selector.should_accept(rgb_u8, timestamp)
+                self.last_parallax = float(parallax)
+                self.last_filter_reason = "ok" if keep_kf else "static"
                 if not keep_kf:
                     self.skipped_static_frames += 1
                     return False, sharp
+        else:
+            with self._kf_lock:
+                self.last_filter_reason = "ok"
         return True, float(sharp)
 
     def add_frame(
@@ -267,6 +277,23 @@ class InterlacedLoopMapSLAM:
             self._next_window_start += self.cfg.window - self.cfg.overlap
             return self._process_window(fidxs, force_anchor=False)
         return None
+
+    def flush_window(self, *, force_anchor: bool = False) -> SlamUpdate | None:
+        """Solve any currently buffered keyframes immediately while allowing capture to continue."""
+        if self.num_frames < 2:
+            return None
+        last_covered = self.submaps[-1].frame_indices[-1] if self.submaps else -1
+        if last_covered >= self.num_frames - 1:
+            if force_anchor and len(self.submaps) >= 4:
+                return self._run_global_anchor_update()
+            return None
+        if not self.submaps:
+            fidxs = list(range(0, self.num_frames))
+        else:
+            start = max(0, min(self._next_window_start, self.num_frames - max(self.cfg.overlap + 2, 10)))
+            fidxs = list(range(start, self.num_frames))
+        self._next_window_start = max(0, self.num_frames - self.cfg.overlap)
+        return self._process_window(fidxs, force_anchor=force_anchor)
 
     def finish(self) -> SlamUpdate | None:
         """Flush trailing buffered frames into a final submap and run a final interlaced anchor pass."""
@@ -596,6 +623,7 @@ class InterlacedLoopMapSLAM:
         if not shattered:
             self.last_anchor_poses = a_poses
             self._last_valid_anchor_weights = use_weights
+            self.last_anchor_fidxs = list(anc_fidxs)
         self.final_anchor_count = len(anc_fidxs)
         self.last_snapped_gaps = len(snapped_gaps)
         self.last_gated_submaps = sum(1 for ok in valid_mask if not ok)

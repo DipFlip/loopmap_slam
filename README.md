@@ -33,10 +33,10 @@ Auto-detects TUM RGB-D, EuRoC MAV, KITTI, `frames.csv`, image folders, video fil
 
 ```bash
 loopmap-slam /path/to/dataset_or_video -o ./out --auto-keyframe
-loopmap-slam /dev/video0 -o ./live_out --indoor
+loopmap-slam /dev/video0 -o ./live_out --indoor --ui
 ```
 
-Useful flags: `--indoor`, `--drone`, `--fps 3.0`, `--duration 60`, `--ref-gt groundtruth.txt`, `--checkpoint /path/to/model.safetensors`.
+Useful flags: `--indoor`, `--drone`, `--ui`, `--ui-port 8796`, `--fps 3.0`, `--duration 60`, `--ref-gt groundtruth.txt`, `--checkpoint /path/to/model.safetensors`.
 
 ## ROS 2 Jazzy
 

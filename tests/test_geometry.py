@@ -186,3 +186,24 @@ def test_loop_bridge_pose_graph_closes_drifted_loop_without_anchors():
     # Closure error at node 4 should shrink from ~2.5m drift down to < 0.05m
     assert np.linalg.norm(opt[4][2] - opt[0][2]) < 0.1
     assert rot_angle_deg(opt[4][1], opt[0][1]) < 1.0
+
+
+def test_live_ui_binary_points_and_zup_transform():
+    import struct
+    from loopmap_slam.live_ui import _c2w_to_zup, _pack_points_binary
+
+    pts = np.array([[1.0, 2.0, 3.0], [-0.5, 0.25, 4.0]], dtype=np.float32)
+    cols = np.array([[255, 10, 20], [0, 128, 250]], dtype=np.uint8)
+    blob = _pack_points_binary(pts, cols)
+    assert len(blob) == 4 + 2 * 12 + 2 * 3
+    assert struct.unpack("<I", blob[:4])[0] == 2
+    pts_back = np.frombuffer(blob[4 : 4 + 24], dtype="<f4").reshape(2, 3)
+    cols_back = np.frombuffer(blob[28:], dtype=np.uint8).reshape(2, 3)
+    assert np.allclose(pts_back, pts)
+    assert np.array_equal(cols_back, cols)
+
+    c2w = np.eye(4, dtype=np.float64)[None]
+    c2w[0, :3, 3] = [0.0, -1.0, 2.0]
+    zup = _c2w_to_zup(c2w)
+    assert np.allclose(zup[0, :3, 3], [2.0, 0.0, 1.0])
+    assert abs(np.linalg.det(zup[0, :3, :3]) - 1.0) < 1e-9
