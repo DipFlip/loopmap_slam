@@ -2,6 +2,12 @@
 
 Real-time streaming monocular SLAM built on Meta's [LoopMap](https://github.com/facebookresearch/loopmap), with a decoupled Python engine (`loopmap_slam`) and ROS 2 Jazzy node (`loopmap_slam_ros2`).
 
+
+
+https://github.com/user-attachments/assets/3c6d425c-49bf-4f49-8a86-946225fe8e5a
+
+
+
 ## How it works
 
 1. **Adaptive keyframing & local submaps (`W=32`, `O=8`, `K=3`, `512px`)** — `--auto-keyframe` uses optical-flow parallax and self-paces to measured GPU throughput (keeping desktop GPUs and edge devices like Jetson Orin realtime without extra tuning); overlapping submaps link via dense IRLS `Sim(3)` odometry.
