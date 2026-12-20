@@ -297,3 +297,70 @@ def test_build_clean_pointcloud_skips_gated_scale_outlier_and_deduplicates_owner
     assert len(pts) > 0
     # Gated 5x ghost at z=7.5 must be completely excluded; all points stay near z=1.0
     assert float(pts[:, 2].max()) < 1.5
+
+
+def test_device_resolution_and_mlx_descriptor_extraction():
+    import sys
+    import types
+    import torch
+    from loopmap_slam.config import SlamConfig
+    from loopmap_slam.device import device_label, empty_device_cache, peak_memory_gib, reset_peak_memory, resolve_device, sync_device
+    from loopmap_slam.loop_closure import extract_dinov3_descriptors
+
+    cfg = SlamConfig()
+    assert cfg.device == "auto"
+    assert cfg.accelerate == "auto"
+    assert cfg.memory_efficient == "auto"
+    assert cfg.max_anchor_patches == 84_000
+
+    assert resolve_device("cpu") == "cpu"
+    assert resolve_device("MLX") == "mlx"
+    assert resolve_device("mps") == "mps"
+    sync_device("cpu")
+    empty_device_cache("cpu")
+    reset_peak_memory("cpu")
+    assert peak_memory_gib("cpu") == (0.0, 0.0)
+    assert "Apple Silicon MLX" in device_label("mlx")
+    assert "Apple Silicon MPS" in device_label("mps")
+
+    # Mock Apple Silicon MLX backend to verify DINOv3 VPR descriptor extraction without mlx installed
+    fake_mx = types.SimpleNamespace(
+        float32=np.float32,
+        array=lambda a, dtype=None: np.asarray(a, dtype=dtype or np.float32),
+        mean=lambda a, axis=None: np.mean(a, axis=axis),
+        maximum=np.maximum,
+        linalg=types.SimpleNamespace(norm=lambda a, axis=None, keepdims=False: np.linalg.norm(a, axis=axis, keepdims=keepdims)),
+        eval=lambda *args: None,
+    )
+    fake_mlx_pkg = types.ModuleType("mlx")
+    fake_mlx_pkg.core = fake_mx  # type: ignore[attr-defined]
+    fake_mlx_core = types.ModuleType("mlx.core")
+    for k, v in vars(fake_mx).items():
+        setattr(fake_mlx_core, k, v)
+
+    class _FakeMLXEncoder:
+        def encode_chunk(self, chunk):
+            # chunk: (V, H, W, 3) -> return (V, 4, 8) deterministic embeddings
+            v = chunk.shape[0]
+            out = np.arange(1, v * 4 * 8 + 1, dtype=np.float32).reshape(v, 4, 8)
+            return out
+
+    fake_mapper = types.SimpleNamespace(image_encoder=_FakeMLXEncoder())
+    prev_mlx = sys.modules.get("mlx")
+    prev_core = sys.modules.get("mlx.core")
+    sys.modules["mlx"] = fake_mlx_pkg
+    sys.modules["mlx.core"] = fake_mlx_core
+    try:
+        imgs = torch.zeros((3, 3, 32, 32), dtype=torch.float32)
+        descs = extract_dinov3_descriptors(fake_mapper, imgs, "mlx")
+        assert descs.shape == (3, 8)
+        assert np.allclose(np.linalg.norm(descs, axis=1), 1.0, atol=1e-5)
+    finally:
+        if prev_mlx is None:
+            sys.modules.pop("mlx", None)
+        else:
+            sys.modules["mlx"] = prev_mlx
+        if prev_core is None:
+            sys.modules.pop("mlx.core", None)
+        else:
+            sys.modules["mlx.core"] = prev_core

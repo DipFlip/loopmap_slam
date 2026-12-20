@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from loopmap_slam.config import SlamConfig
+from loopmap_slam.device import device_label, peak_memory_gib
 from loopmap_slam.io import (
     detect_input_format,
     evaluate_trajectory,
@@ -82,7 +83,9 @@ def main() -> None:
     ap.add_argument("-o", "--out", required=True, help="Output directory")
     ap.add_argument("--format", default="auto", choices=["auto", "tum", "euroc", "kitti", "frames_csv", "images", "video", "camera"])
     ap.add_argument("--checkpoint", default="facebook/loopmap", help="Local .safetensors path or HF repo ID")
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default="auto", help="Accelerator: auto (default), cuda, mps, mlx, xpu, or cpu")
+    ap.add_argument("--accelerate", default="auto", choices=["auto", "balanced", "sparse", "low_vram", "off"], help="LoopMap accelerated attention & fused kernel preset")
+    ap.add_argument("--memory-efficient", default="auto", choices=["auto", "on", "offload", "low_vram", "off"], help="LoopMap W8A16/chunked memory preset")
     ap.add_argument("--title", default=None)
     ap.add_argument("--fps", type=float, default=0.0, help="Optional max ingest FPS (0 = all frames, pair with --auto-keyframe)")
     ap.add_argument("--duration", type=float, default=0.0, help="Live camera capture duration in seconds (0 = until Ctrl-C)")
@@ -94,7 +97,7 @@ def main() -> None:
     ap.add_argument("--overlap", type=int, default=8)
     ap.add_argument("--k-submap", type=int, default=3)
     ap.add_argument("--k-anchor", type=int, default=6)
-    ap.add_argument("--max-anchor-patches", type=int, default=42_000, help="Aspect-ratio-invariant token budget for global anchors")
+    ap.add_argument("--max-anchor-patches", type=int, default=84_000, help="Aspect-ratio-invariant token budget for global anchors")
     ap.add_argument("--max-anchors", type=int, default=None, help="Optional explicit anchor frame cap (overrides --max-anchor-patches)")
     ap.add_argument("--anchor-every", type=int, default=10)
     ap.add_argument("--no-loop-bridges", action="store_true", help="Disable long-horizon DINOv3 loop-closure bridges")
@@ -124,6 +127,8 @@ def main() -> None:
     cfg = SlamConfig(
         checkpoint=args.checkpoint,
         device=args.device,
+        accelerate=args.accelerate,
+        memory_efficient=args.memory_efficient,
         long_side=args.long_side,
         anchor_long_side=args.anchor_long_side,
         window=args.window,
@@ -182,8 +187,7 @@ def main() -> None:
     if slam.num_frames == 0:
         raise SystemExit(f"No valid frames accepted from {src} (format={fmt}, saw={n_seen})")
 
-    peak_alloc = torch.cuda.max_memory_allocated() / 1024 ** 3 if cfg.device.startswith("cuda") else 0.0
-    peak_res = torch.cuda.max_memory_reserved() / 1024 ** 3 if cfg.device.startswith("cuda") else 0.0
+    peak_alloc, peak_res = peak_memory_gib(slam.device)
 
     stamps = np.asarray(slam.timestamps, dtype=np.float64)
     rel_ts = stamps - stamps[0]
@@ -236,6 +240,7 @@ def main() -> None:
         )
 
     print(f"\n=== [{title}] Interlaced LoopMap-SLAM ({fmt}) ===")
+    print(f"  Device:  {device_label(slam.device)} | accelerate={cfg.accelerate}, memory={cfg.memory_efficient}")
     print(
         f"  Frames:  {slam.num_frames}/{n_seen} accepted "
         f"(filtered={slam.rejected_frames}, static_skip={slam.skipped_static_frames}) | "
@@ -290,6 +295,9 @@ def main() -> None:
         "ref_csv": str(ref_gt_path) if ref_gt_path else None,
         "streaming_slam": True,
         "interlaced_slam": True,
+        "device": slam.device,
+        "accelerate": cfg.accelerate,
+        "memory_efficient": cfg.memory_efficient,
         "num_frames": slam.num_frames,
         "input_frames": n_seen,
         "rejected_frames": slam.rejected_frames,

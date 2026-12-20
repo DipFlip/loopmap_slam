@@ -11,8 +11,10 @@ class SlamConfig:
 
     # Model / device
     checkpoint: str = "facebook/loopmap"  # Local .safetensors path or HF Hub repo ID
-    device: str = "cuda"
-    chunk_tokens: int = 65536
+    device: str = "auto"                  # "auto" (cuda/xpu/mps/cpu), "cuda", "mps", "mlx", "xpu", or "cpu"
+    accelerate: str = "auto"              # LoopMap schedule: "auto" | "balanced" | "sparse" | "low_vram" | "off"
+    memory_efficient: str = "auto"        # Memory schedule: "auto" (W8A16 + chunked) | "on" | "offload" | "low_vram" | "off"
+    chunk_tokens: int | None = None       # Optional explicit chunk override (None = use memory_efficient preset)
     host_offload_above_patches: int | None = None
 
     # Local submap frontend
@@ -24,7 +26,7 @@ class SlamConfig:
     # Aspect-ratio-invariant token-budgeted interlaced global anchor backend
     anchor_long_side: int = 384
     k_anchor: int = 6
-    max_anchor_patches: int = 42_000  # ~97f @ 4:3, ~125f @ 16:9, ~250f @ 3.3:1 -> flat ~8.5 GiB VRAM
+    max_anchor_patches: int = 84_000  # ~195f @ 4:3, ~250f @ 16:9, ~400f @ 3.3:1 (~5-7 GiB w/ W8A16 + ASAP3R)
     max_anchors: int | None = None    # Optional explicit frame cap (overrides token budget when set)
     anchor_every: int = 10            # Refresh global anchors every N submaps
     enable_gap_repair: bool = True
