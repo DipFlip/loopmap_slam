@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from loopmap_slam.alignment import (
 )
 from loopmap_slam.anchors import check_anchor_odom_consistency, select_motion_aware_anchors
 from loopmap_slam.config import SlamConfig
+from loopmap_slam.device import empty_device_cache, reset_peak_memory, resolve_device, sync_device
 from loopmap_slam.filtering import KeyframeSelector, compute_sharpness, is_valid_frame
 from loopmap_slam.loop_closure import (
     extract_dinov3_descriptors,
@@ -83,30 +85,49 @@ class InterlacedLoopMapSLAM:
 
     def __init__(self, config: SlamConfig | None = None, mapper: LoopMapper | None = None):
         self.cfg = config or SlamConfig()
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        self.device = resolve_device(self.cfg.device)
+        if self.device.startswith("cuda") and torch.cuda.is_available():
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
         if mapper is not None:
             self.mapper = mapper
         else:
             ckpt = Path(self.cfg.checkpoint)
-            if ckpt.is_file():
-                self.mapper = LoopMapper.from_checkpoint(ckpt, device=self.cfg.device)
+            loader = LoopMapper.from_checkpoint if ckpt.is_file() else LoopMapper.from_pretrained
+            load_target = ckpt if ckpt.is_file() else self.cfg.checkpoint
+            sig = inspect.signature(loader)
+            if "accelerate" in sig.parameters:
+                mem_opt: str | dict[str, object] = self.cfg.memory_efficient
+                if self.cfg.chunk_tokens is not None or self.cfg.host_offload_above_patches is not None:
+                    mem_dict: dict[str, object] = {}
+                    if self.cfg.memory_efficient != "auto":
+                        mem_dict["preset"] = self.cfg.memory_efficient
+                    if self.cfg.chunk_tokens is not None:
+                        mem_dict["chunk_tokens"] = int(self.cfg.chunk_tokens)
+                    if self.cfg.host_offload_above_patches is not None:
+                        mem_dict["host_offload_above_patches"] = int(self.cfg.host_offload_above_patches)
+                    mem_opt = mem_dict
+                self.mapper = loader(
+                    load_target,
+                    device=self.device,
+                    accelerate=self.cfg.accelerate,
+                    memory_efficient=mem_opt,
+                )
             else:
-                self.mapper = LoopMapper.from_pretrained(self.cfg.checkpoint, device=self.cfg.device)
-
-        self.mapper.model.memory_efficient_inference = MemoryEfficientInference(
-            chunk_tokens=self.cfg.chunk_tokens,
-            host_offload_above_patches=self.cfg.host_offload_above_patches,
-        )
-        # Pre-cast encoder & aggregator Linear/Conv2d weights to bf16 on Ampere+ GPUs:
-        # matches internal bf16 autocast bit-for-bit while saving ~1.7 GiB VRAM.
-        if self.cfg.device.startswith("cuda") and torch.cuda.is_bf16_supported():
-            for sub in (self.mapper.model.image_encoder, self.mapper.model.aggregator):
-                for mod in sub.modules():
-                    if isinstance(mod, (nn.Linear, nn.Conv2d)):
-                        mod.to(torch.bfloat16)
-            torch.cuda.empty_cache()
+                # Backward compatibility with older upstream LoopMap releases
+                self.mapper = loader(load_target, device=self.device)
+                if hasattr(self.mapper, "model"):
+                    self.mapper.model.memory_efficient_inference = MemoryEfficientInference(
+                        chunk_tokens=self.cfg.chunk_tokens or 65536,
+                        host_offload_above_patches=self.cfg.host_offload_above_patches,
+                    )
+                    if self.device.startswith("cuda") and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+                        for sub in (self.mapper.model.image_encoder, self.mapper.model.aggregator):
+                            for mod in sub.modules():
+                                if isinstance(mod, (nn.Linear, nn.Conv2d)):
+                                    mod.to(torch.bfloat16)
+                        empty_device_cache(self.device)
 
         self._kf_lock = threading.Lock()
         self._warmed_up = False
@@ -274,7 +295,7 @@ class InterlacedLoopMapSLAM:
                 self._eff_max_anchors = int(self.cfg.max_anchors)
             else:
                 patches_per_frame = (self.anchor_hw[0] // 16) * (self.anchor_hw[1] // 16)
-                self._eff_max_anchors = int(min(300, max(48, self.cfg.max_anchor_patches // max(1, patches_per_frame))))
+                self._eff_max_anchors = int(min(400, max(48, self.cfg.max_anchor_patches // max(1, patches_per_frame))))
 
         gi = len(self.timestamps)
         sub_img = _resize_rgb_u8(rgb_u8, self.submap_hw)
@@ -364,9 +385,8 @@ class InterlacedLoopMapSLAM:
         batch = torch.stack([self._get_submap_tensor(i) for i in range(n_w)])
         with torch.no_grad():
             _ = self.mapper.loop(batch, max_steps=1, decode_steps=[1], adaptive_stopping=False)
-            if self.cfg.device.startswith("cuda"):
-                torch.cuda.synchronize()
-                torch.cuda.reset_peak_memory_stats()
+            sync_device(self.device)
+            reset_peak_memory(self.device)
         self._warmed_up = True
 
     def _ensure_descriptors_upto(self, n_frames: int) -> None:
@@ -378,7 +398,7 @@ class InterlacedLoopMapSLAM:
         for i in range(start, n_frames, chunk):
             j = min(n_frames, i + chunk)
             batch = torch.stack([_u8_hwc_to_chw_f32(self.anchor_u8[k]) for k in range(i, j)])
-            vecs = extract_dinov3_descriptors(self.mapper, batch, self.cfg.device)
+            vecs = extract_dinov3_descriptors(self.mapper, batch, self.device)
             for v in vecs:
                 self._frame_descs.append(v)
         self.t_loops += time.time() - t0
@@ -414,7 +434,7 @@ class InterlacedLoopMapSLAM:
                 path_dist,
                 k_bridge=self.cfg.k_loop_bridge,
                 max_cycle_pos_ratio=self.cfg.loop_cycle_pos_ratio,
-                device=self.cfg.device,
+                device=self.device,
             )
             if res is not None:
                 T_j_m, ew = res
@@ -446,8 +466,7 @@ class InterlacedLoopMapSLAM:
                 decode_steps=[self.cfg.k_submap],
                 adaptive_stopping=False,
             )
-            if self.cfg.device.startswith("cuda"):
-                torch.cuda.synchronize()
+            sync_device(self.device)
         sub_dt = time.time() - t0
         self.t_submaps += sub_dt
 
@@ -534,8 +553,7 @@ class InterlacedLoopMapSLAM:
                 decode_steps=[self.cfg.k_anchor],
                 adaptive_stopping=False,
             )
-            if self.cfg.device.startswith("cuda"):
-                torch.cuda.synchronize()
+            sync_device(self.device)
         anc_rec = anc_loop.primary
         anc_c2w = anc_rec.camera_to_world.cpu().numpy().astype(np.float32)
         anc_K = anc_rec.intrinsics.cpu().numpy().astype(np.float32)

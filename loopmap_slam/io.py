@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
 from typing import Callable, Iterator
@@ -215,6 +216,40 @@ def iter_input_frames(
     cap.release()
 
 
+def open_camera_capture(
+    source: str | Path,
+    *,
+    width: int = 1280,
+    height: int = 720,
+    cam_fps: float = 30.0,
+) -> cv2.VideoCapture:
+    """Open a live camera cross-platform (AVFoundation on macOS, V4L2 on Linux, default fallback)."""
+    src_s = str(source).strip()
+    dev: int | str = int(src_s) if src_s.isdigit() else src_s
+    cap: cv2.VideoCapture | None = None
+    if sys.platform == "darwin":
+        cap = cv2.VideoCapture(dev, cv2.CAP_AVFOUNDATION)
+    elif sys.platform.startswith("linux"):
+        cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+    if cap is None or not cap.isOpened():
+        cap = cv2.VideoCapture(dev)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open live camera source: {source}")
+
+    # MJPG works reliably on Linux UVC cameras; macOS AVFoundation prefers its native pixel format
+    if sys.platform.startswith("linux"):
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+    cap.set(cv2.CAP_PROP_FPS, float(cam_fps))
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+
+    # Flush a few initial frames so auto-exposure & white-balance settle
+    for _ in range(8):
+        cap.read()
+    return cap
+
+
 def iter_live_camera_frames(
     source: str | Path,
     *,
@@ -228,7 +263,7 @@ def iter_live_camera_frames(
     stop_event: threading.Event | None = None,
     queue_size: int = 96,
 ) -> Iterator[tuple[np.ndarray, float, float | None, int]]:
-    """Stream frames from a live V4L2/OpenCV camera on a dedicated background capture thread.
+    """Stream frames from a live camera (AVFoundation/V4L2/OpenCV) on a dedicated background thread.
 
     Runs optional ``filter_fn(rgb_u8, ts, queue_pressure) -> (keep, sharpness)`` inside the
     capture thread so 30 Hz camera capture & optical-flow keyframing never stall during GPU
@@ -236,23 +271,7 @@ def iter_live_camera_frames(
 
     Yields ``(rgb_u8, timestamp_s, pre_filtered_sharpness_or_None, total_raw_frames_seen)``.
     """
-    src_s = str(source).strip()
-    dev: int | str = int(src_s) if src_s.isdigit() else src_s
-    cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(dev)
-    if not cap.isOpened():
-        raise RuntimeError(f"Could not open live camera source: {source}")
-
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-    cap.set(cv2.CAP_PROP_FPS, float(cam_fps))
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
-
-    # Flush a few initial frames so auto-exposure & white-balance settle
-    for _ in range(8):
-        cap.read()
+    cap = open_camera_capture(source, width=width, height=height, cam_fps=cam_fps)
 
     q: queue.Queue[tuple[np.ndarray, float, float | None, int] | None] = queue.Queue(maxsize=queue_size)
     internal_stop = stop_event or threading.Event()

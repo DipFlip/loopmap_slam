@@ -8,18 +8,32 @@ import numpy as np
 import torch
 
 from loopmap_slam.alignment import Submap, align_submaps_dense, compute_valid_depth_mask
+from loopmap_slam.device import sync_device
 from loopmap_slam.sim3 import Sim3, rot_angle_deg, sim3_compose, sim3_inv
 
 
 def extract_dinov3_descriptors(mapper, images_chw: torch.Tensor, device: str) -> np.ndarray:
-    """Extract L2-normalized global descriptors using LoopMap's already-loaded image encoder."""
+    """Extract L2-normalized global descriptors using LoopMap's already-loaded image encoder.
+
+    Supports PyTorch backends (CUDA/ROCm/XPU/MPS/CPU) and native Apple Silicon MLX.
+    """
+    dev = device.strip().lower()
+    if dev == "mlx" or (not hasattr(mapper, "model") and hasattr(mapper, "image_encoder")):
+        import mlx.core as mx
+
+        imgs_nhwc = np.transpose(images_chw.detach().cpu().numpy().astype(np.float32), (0, 2, 3, 1))
+        toks = mapper.image_encoder.encode_chunk(mx.array(imgs_nhwc, dtype=mx.float32))
+        vec = mx.mean(toks.astype(mx.float32), axis=1)
+        vec = vec / mx.maximum(mx.linalg.norm(vec, axis=-1, keepdims=True), 1e-12)
+        mx.eval(vec)
+        return np.asarray(vec, dtype=np.float32)
+
     with torch.no_grad():
         x = images_chw.unsqueeze(0).to(device)
         toks = mapper.model.image_encoder(x)  # (V, P, D)
         vec = toks.float().mean(dim=1)
         vec = torch.nn.functional.normalize(vec, dim=-1)
-        if device.startswith("cuda"):
-            torch.cuda.synchronize()
+        sync_device(device)
     return vec.cpu().numpy().astype(np.float32)
 
 
@@ -103,8 +117,7 @@ def verify_loop_bridge(
     batch = torch.stack([get_frame_tensor(g) for g in bridge_f])
     with torch.no_grad():
         b_loop = mapper.loop(batch, max_steps=k_bridge, decode_steps=[k_bridge], adaptive_stopping=False)
-        if device.startswith("cuda"):
-            torch.cuda.synchronize()
+        sync_device(device)
     brec = b_loop.primary
     bdep = brec.depth.cpu().numpy()
     b_sm = Submap(

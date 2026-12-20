@@ -90,7 +90,8 @@ class LoopMapSlamNode(Node):
         self.declare_parameter("publish_tf", True)
 
         self.declare_parameter("checkpoint", "facebook/loopmap")
-        self.declare_parameter("device", "cuda")
+        self.declare_parameter("device", "auto")
+        self.declare_parameter("accelerate", "auto")
         self.declare_parameter("auto_keyframe", True)
         self.declare_parameter("long_side", 512)
         self.declare_parameter("anchor_long_side", 384)
@@ -98,7 +99,7 @@ class LoopMapSlamNode(Node):
         self.declare_parameter("overlap", 8)
         self.declare_parameter("k_submap", 3)
         self.declare_parameter("k_anchor", 6)
-        self.declare_parameter("max_anchor_patches", 42000)
+        self.declare_parameter("max_anchor_patches", 84000)
         self.declare_parameter("anchor_every", 10)
         self.declare_parameter("enable_loop_bridges", True)
         self.declare_parameter("filter_bad_frames", True)
@@ -121,6 +122,7 @@ class LoopMapSlamNode(Node):
         self.cfg = SlamConfig(
             checkpoint=str(self.get_parameter("checkpoint").value),
             device=str(self.get_parameter("device").value),
+            accelerate=str(self.get_parameter("accelerate").value),
             long_side=int(self.get_parameter("long_side").value),
             anchor_long_side=int(self.get_parameter("anchor_long_side").value),
             window=int(self.get_parameter("window").value),

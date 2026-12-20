@@ -16,10 +16,10 @@ from typing import Any, Callable
 
 import cv2
 import numpy as np
-import torch
 
 from loopmap_slam.config import SlamConfig
-from loopmap_slam.io import write_kitti_trajectory, write_tum_trajectory
+from loopmap_slam.device import device_label, empty_device_cache, peak_memory_gib, reset_peak_memory, resolve_device
+from loopmap_slam.io import open_camera_capture, write_kitti_trajectory, write_tum_trajectory
 from loopmap_slam.slam import InterlacedLoopMapSLAM
 
 # Right-handed rotation from OpenCV camera-0 world (+X right, +Y down, +Z forward)
@@ -324,11 +324,7 @@ def _refresh_map_snapshot(
 
     ranges = [[int(sm.frame_indices[0]), int(sm.frame_indices[-1])] for sm in slam.submaps]
     anc_fidxs = [int(i) for i in slam.last_anchor_fidxs]
-    vram = (
-        torch.cuda.max_memory_allocated() / 1024**3
-        if slam.cfg.device.startswith("cuda") and torch.cuda.is_available()
-        else 0.0
-    )
+    vram, _ = peak_memory_gib(slam.device)
     sec_per_kf = slam.steady_sec_per_kf if slam.submaps else 0.0
 
     with state.lock:
@@ -414,14 +410,15 @@ def run_live_camera_ui(
     no_ply: bool = False,
     rectifier: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> None:
-    """Start the live 3D WebUI HTTP server, background V4L2 camera thread, and GPU SLAM loop."""
+    """Start the live 3D WebUI HTTP server, background camera thread, and SLAM loop."""
     out_dir.mkdir(parents=True, exist_ok=True)
     state = LiveSlamState(window=cfg.window, overlap=cfg.overlap)
     srv = _start_http_server(state, host, port)
 
     hostname = socket.gethostname()
+    resolved_dev = resolve_device(cfg.device)
     print(f"[live-ui] Serving 3D SLAM WebUI on http://{host}:{port}/ (e.g. http://{hostname}:{port}/)", flush=True)
-    print(f"[live-ui] Loading LoopMap model ({cfg.checkpoint}) on {cfg.device}...", flush=True)
+    print(f"[live-ui] Loading LoopMap model ({cfg.checkpoint}) on {device_label(resolved_dev)}...", flush=True)
 
     slam = InterlacedLoopMapSLAM(cfg)
     with state.lock:
@@ -431,22 +428,11 @@ def run_live_camera_ui(
             state.min_dt = float(slam._kf_selector.min_dt)
             state.parallax_thresh = float(slam._kf_selector.min_parallax_frac)
 
-    src_s = str(source).strip()
-    dev: int | str = int(src_s) if src_s.isdigit() else src_s
-    cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(dev)
-    if not cap.isOpened():
+    try:
+        cap = open_camera_capture(source, width=cam_width, height=cam_height, cam_fps=30.0)
+    except Exception:
         srv.shutdown()
-        raise RuntimeError(f"Could not open live camera source: {source}")
-
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(cam_width))
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(cam_height))
-    cap.set(cv2.CAP_PROP_FPS, 30.0)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
-    for _ in range(8):
-        cap.read()
+        raise
 
     kf_queue: queue.Queue[tuple[np.ndarray, float, float]] = queue.Queue(maxsize=96)
     min_dt_cap = (1.0 / max_fps - 1e-4) if max_fps > 0.0 else 0.0
@@ -600,9 +586,8 @@ def run_live_camera_ui(
                 slam.reset()
                 last_kf_time = time.monotonic()
                 last_anchored_submaps = 0
-                if cfg.device.startswith("cuda") and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                    torch.cuda.reset_peak_memory_stats()
+                empty_device_cache(slam.device)
+                reset_peak_memory(slam.device)
                 with state.lock:
                     state.clear_map_locked()
                 print("[live-ui] Map reset via UI.", flush=True)

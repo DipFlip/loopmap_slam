@@ -7,7 +7,8 @@ loopmap_slam_node:
     publish_tf: true
 
     checkpoint: "facebook/loopmap"     # Local .safetensors path or HF Hub repo ID
-    device: "cuda"
+    device: "auto"                     # auto | cuda | mps | mlx | xpu | cpu
+    accelerate: "auto"                 # auto | balanced | sparse | low_vram | off
     auto_keyframe: true                # Adaptive GPU-paced optical-flow keyframing (skips static frames)
     long_side: 512
     anchor_long_side: 384
@@ -15,7 +16,7 @@ loopmap_slam_node:
     overlap: 8
     k_submap: 3
     k_anchor: 6
-    max_anchor_patches: 42000          # Aspect-ratio-invariant token budget (~8.5 GiB VRAM)
+    max_anchor_patches: 84000          # Aspect-ratio-invariant token budget (~5-7 GiB w/ W8A16 + ASAP3R)
     anchor_every: 10
     enable_loop_bridges: true
 
